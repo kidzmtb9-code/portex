@@ -218,6 +218,9 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "true" | "True" => Tok::True,
                     "false" | "False" => Tok::False,
                     "def" => Tok::Fn,
+                    "and" => Tok::AndAnd,
+                    "or" => Tok::OrOr,
+                    "not" => Tok::Bang,
                     "None" | "nil" => Tok::Ident("__nil__".into()),
                     _ => Tok::Ident(word),
                 });
@@ -630,7 +633,7 @@ impl Parser {
         loop {
             let op = if self.eat(&Tok::In) {
                 "in"
-            } else if *self.peek() == Tok::Ident("not".into())
+            } else if *self.peek() == Tok::Bang
                 && self.toks.get(self.pos + 1) == Some(&Tok::In)
             {
                 self.next();
@@ -1167,7 +1170,7 @@ fn eval(expr: &Expr, env: &Rc<RefCell<Env>>) -> Result<Value, String> {
                         ("string", "ascii_uppercase") => Some(Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into())),
                         ("string", "digits") => Some(Value::Str("0123456789".into())),
                         ("sys", "platform") => Some(Value::Str(std::env::consts::OS.into())),
-                        ("sys", "version") => Some(Value::Str("Portex 0.14.0".into())),
+                        ("sys", "version") => Some(Value::Str("Portex 0.15.0".into())),
                         ("sys", "argv") => Some(Value::Array(Rc::new(RefCell::new(std::env::args().map(Value::Str).collect())))),
                         ("os", "path") => Some(Value::Module("os.path".into())),
                         ("os", "name") => Some(Value::Str(std::env::consts::OS.into())),
@@ -2824,18 +2827,108 @@ fn load_program(path: &str) -> Vec<Stmt> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let usage = || {
-        eprintln!("Portex programming language + Rust compiler v0.2.0");
+        eprintln!("Portex programming language v0.15.0");
         eprintln!("usage:");
         eprintln!("  portex run <file.px>            run with the interpreter");
         eprintln!("  portex build <file.px> [-o out] compile to a native executable");
         eprintln!("  portex emit-rust <file.px>      show the generated Rust code");
         eprintln!("  portex <file.px>                same as run");
+        eprintln!("  portex --version                show version");
+        eprintln!("  portex --help                   show this help");
+        eprintln!("  portex check <file.px>          parse and report syntax errors");
+        eprintln!("  portex lint <file.px>           check + style warnings");
+        eprintln!("  portex fmt <file.px>            format in place (whitespace)");
+        eprintln!("  portex repl                     interactive prompt");
+        eprintln!("  portex new <name>               create a new project");
+        eprintln!("  portex test                     run tests/*.px");
     };
     if args.len() < 2 {
         usage();
         exit(2);
     }
     match args[1].as_str() {
+        "--version" | "-V" | "version" => println!("portex 0.15.0"),
+        "--help" | "-h" | "help" => usage(),
+        "check" => {
+            let Some(path) = args.get(2) else { usage(); exit(2) };
+            let program = load_program(path);
+            println!("{path}: ok ({} statements)", program.len());
+        }
+        "lint" => {
+            let Some(path) = args.get(2) else { usage(); exit(2) };
+            let src = fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("cannot read {path}: {e}"); exit(1) });
+            let _ = load_program(path);
+            let mut warnings = 0;
+            for (i, line) in src.lines().enumerate() {
+                if line.contains('\t') { println!("{path}:{}: warning: tab character, use spaces", i + 1); warnings += 1; }
+                if line.len() > 120 { println!("{path}:{}: warning: line longer than 120 characters", i + 1); warnings += 1; }
+                if line.ends_with(' ') { println!("{path}:{}: warning: trailing whitespace", i + 1); warnings += 1; }
+            }
+            println!("{path}: lint done, {warnings} warning(s)");
+        }
+        "fmt" => {
+            let Some(path) = args.get(2) else { usage(); exit(2) };
+            let src = fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("cannot read {path}: {e}"); exit(1) });
+            let _ = load_program(path);
+            let mut out: Vec<String> = src.lines().map(|l| l.trim_end().replace('\t', "    ")).collect();
+            while out.last().map(|l| l.is_empty()).unwrap_or(false) { out.pop(); }
+            fs::write(path, out.join("\n") + "\n").unwrap_or_else(|e| { eprintln!("cannot write {path}: {e}"); exit(1) });
+            println!("formatted {path}");
+        }
+        "repl" => {
+            use std::io::{BufRead, Write};
+            println!("Portex 0.15.0 REPL - type code, Ctrl+C to exit");
+            let global = Env::new(None);
+            let stdin = std::io::stdin();
+            loop {
+                print!("portex> ");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 { break; }
+                let line = line.trim();
+                if line.is_empty() { continue; }
+                if line == "exit" || line == "quit" { break; }
+                let src = preprocess_python_style(line);
+                match lex(&src).and_then(|toks| { let mut p = Parser { toks, pos: 0 }; p.program() }) {
+                    Ok(program) => {
+                        if let Err(e) = exec_block(&program, &global) {
+                            eprintln!("Portex error: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("Portex error: {e}"),
+                }
+            }
+        }
+        "new" => {
+            let Some(name) = args.get(2) else { usage(); exit(2) };
+            let dir = std::path::Path::new(name);
+            if dir.exists() { eprintln!("{name} already exists"); exit(1); }
+            fs::create_dir_all(dir).unwrap_or_else(|e| { eprintln!("cannot create {name}: {e}"); exit(1) });
+            fs::write(dir.join("portex.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n")).unwrap();
+            fs::write(dir.join("main.px"), "print(\"Hello from Portex!\")\n").unwrap();
+            fs::write(dir.join("README.md"), format!("# {name}\n\nA Portex project. Run it with:\n\n    portex run main.px\n")).unwrap();
+            println!("created project {name}/ (portex.toml, main.px, README.md)");
+        }
+        "test" => {
+            let mut passed = 0;
+            let mut failed = 0;
+            if let Ok(entries) = fs::read_dir("tests") {
+                let mut files: Vec<_> = entries.flatten().map(|e| e.path())
+                    .filter(|p| p.extension().map(|e| e == "px").unwrap_or(false)).collect();
+                files.sort();
+                for file in files {
+                    let path = file.to_string_lossy().to_string();
+                    let program = load_program(&path);
+                    let global = Env::new(None);
+                    match exec_block(&program, &global) {
+                        Ok(_) => { println!("PASS {path}"); passed += 1; }
+                        Err(e) => { println!("FAIL {path}: {e}"); failed += 1; }
+                    }
+                }
+            }
+            println!("{passed} passed, {failed} failed");
+            if failed > 0 { exit(1); }
+        }
         "run" => {
             let Some(path) = args.get(2) else { usage(); exit(2) };
             let program = load_program(path);

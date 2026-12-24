@@ -243,7 +243,7 @@ fn vx_get_attr(t: Value, attr: &str) -> Value {
             ("string", "ascii_uppercase") => Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into()),
             ("string", "digits") => Value::Str("0123456789".into()),
             ("sys", "platform") => Value::Str(std::env::consts::OS.into()),
-            ("sys", "version") => Value::Str("Portex 0.14.0".into()),
+            ("sys", "version") => Value::Str("Portex 0.15.0".into()),
             ("sys", "argv") => Value::Array(std::env::args().map(Value::Str).collect()),
             ("os", "path") => Value::Module("os.path".into()),
             ("os", "name") => Value::Str(std::env::consts::OS.into()),

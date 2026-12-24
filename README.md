@@ -1,17 +1,26 @@
 # Portex Programming Language
 
-Portex is a small programming language created by **Pragyan Basnet**.
-Written in Rust. Portex has an interpreter AND a compiler: the compiler turns
-Portex code into Rust code, then rustc turns that into a native executable.
+Portex is a programming language created by **Pragyan Basnet** (current
+version **v0.15.0**; see CHANGELOG.md). Written in Rust. Portex is
+Python-like to write and has an interpreter AND a compiler: the compiler
+turns Portex code into Rust code, then rustc turns that into a native
+executable. It includes a standard library, an LSP server for all major
+editors, and a built-in AI library (tensors, autograd, transformer, BPE
+tokenizer, training engine). Language behavior is defined in SPEC.md;
+the path to v1.0.0 is in ROADMAP.md.
 
 ## Run or compile a Portex program
 ```bash
 cargo run --release -- run examples/hello.px          # interpreter
 cargo run --release -- build examples/hello.px        # compile to native executable ./hello
 cargo run --release -- emit-rust examples/hello.px    # see generated Rust code
+portex --version   # version
+portex --help      # all commands: run build check lint fmt repl new test
+portex test        # run the test suite in tests/
+portex new my-project
 ```
 
-## Language guide (v0.7.0)
+## Language guide
 
 Variables:
 ```portex

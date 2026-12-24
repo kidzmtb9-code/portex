@@ -1,0 +1,9 @@
+import math
+import json
+import statistics
+assert math.sqrt(144) == 12
+assert math.floor(3.7) == 3
+data = json.loads('{"a": [1, 2, 3]}')
+assert data["a"][1] == 2
+assert statistics.mean([1, 2, 3, 4]) == 2.5
+print("stdlib tests ok")

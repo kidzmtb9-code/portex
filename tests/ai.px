@@ -1,0 +1,11 @@
+import ai
+assert ai.matmul([[1, 2], [3, 4]], [[5, 6], [7, 8]]) == [[19, 22], [43, 50]]
+assert ai.broadcast_add([[1, 2], [3, 4]], [10, 20]) == [[11, 22], [13, 24]]
+assert ai.shape([[[1, 2]]]) == [1, 1, 2]
+grads = ai.gradient_matmul([[1, 2], [3, 4]], [[5, 6], [7, 8]])
+assert grads[0] == [[11, 15], [11, 15]]
+assert ai.gradient_check([[1, 2], [3, 4]], [[5, 6], [7, 8]]) < 0.000001
+tok = ai.train_tokenizer("portex is fast portex learns fast", 40)
+ids = ai.tokenizer_encode(tok[0], "portex is fast")
+assert ai.tokenizer_decode(tok[0], ids) == "portex is fast"
+print("ai tests ok")
