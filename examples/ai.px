@@ -22,14 +22,38 @@ print("autograd f(1), f'(1):", ai.autograd(1))
 # Tokenizer
 print("words:", ai.tokenize("Portex can learn AI!"))
 print("vocab:", ai.vocab("banana"))
+print("large vocab size:", len(ai.large_vocab()))
 print("encode:", ai.encode("banana", "banana"))
 print("decode:", ai.decode([1, 0, 2], "banana"))
 
 # Train a transformer language model and generate text (inference)
 text = "pragyan built portex. portex is fast. pragyan loves ai. portex can learn. "
-result = ai.train_transformer(text, 800)
+result = ai.train_transformer(text, 250, 32, 4, 2, 16)
 model = result[0]
 print("model id:", model)
 print("parameters:", result[1])
 print("final loss:", result[2])
+print("model info [params, loss, vocab, emb, heads, layers, ctx]:", ai.model_info(model))
 print("generated:", ai.generate(model, "pragyan ", 40, 0.7))
+
+# Large-scale dataset pipeline
+raw = "  Portex   AI\n\n  dataset   pipeline  "
+clean = ai.clean_text(raw)
+print("cleaned:", clean)
+print("dataset stats [chars, words, lines, unique]:", ai.dataset_stats(text))
+parts = ai.split_dataset(text, 0.8)
+print("train chars:", len(parts[0]), "test chars:", len(parts[1]))
+print("batches:", len(ai.batches(text, 16)))
+
+# Production checkpoint save and load
+size = ai.save_model(model, "/tmp/portex-model.ckpt")
+print("checkpoint bytes:", size)
+loaded = ai.load_model("/tmp/portex-model.ckpt")
+print("loaded model:", loaded)
+print("loaded info:", ai.model_info(loaded))
+print("loaded generated:", ai.generate(loaded, "pragyan ", 20, 0.7))
+
+# Distributed training: 2 workers, data parallel, weights averaged
+dist = ai.train_distributed(text, 30, 2, 32, 4, 2, 16)
+print("distributed model:", dist[0], "params:", dist[1], "avg loss:", dist[2])
+print("distributed generated:", ai.generate(dist[0], "portex ", 20, 0.7))

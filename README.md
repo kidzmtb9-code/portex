@@ -130,3 +130,11 @@ Editor support for all IDEs lives in `editors/` (VS Code, Neovim, Emacs, Sublime
 - Training and inference: `ai.train_transformer(text, steps)` returns `[model_id, parameters, loss]`; `ai.generate(model_id, prompt, count, temperature)` generates text; `ai.model_info(model_id)` reports parameters, loss, vocabulary size
 
 See `examples/ai.px`. This is a small educational model (thousands of parameters), not a ChatGPT-scale system: big LLMs need billions of parameters, huge datasets, and GPU clusters.
+
+### Bigger models, dataset pipeline, checkpoints, distributed training (v0.10.0)
+
+- Embeddings are now **32-dimensional by default** (was 16), with **4 attention heads**, **2 transformer layers**, layer normalization, and context 16. Architecture is configurable: `ai.train_transformer(text, steps, emb_dim, heads, layers, context)` — try 64 or 128 for bigger models (slower on CPU).
+- **Large character vocabulary**: 225 characters (printable ASCII + whitespace + Devanagari for Nepali/Hindi), plus any extra characters in your text. `ai.large_vocab()` lists them.
+- **Dataset pipeline**: `ai.load_dataset(path)`, `ai.clean_text(text)`, `ai.dataset_stats(text)`, `ai.split_dataset(text, ratio)`, `ai.batches(text, chunk_size)`.
+- **Production checkpoints**: `ai.save_model(model_id, path)` saves architecture, vocabulary, loss, and all weights; `ai.load_model(path)` restores it in any later run.
+- **Distributed training**: `ai.train_distributed(text, steps, workers, emb_dim, heads, layers, context)` splits the dataset across worker threads (data parallel), trains a replica per worker, and averages the weights into one model.

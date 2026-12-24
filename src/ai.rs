@@ -114,6 +114,18 @@ pub fn char_vocab(text: &str) -> Vec<char> {
     chars
 }
 
+/// Large character-level vocabulary: printable ASCII, whitespace, and the
+/// Devanagari block (for Nepali/Hindi text), so models can handle far more
+/// characters than only those seen in a small training text.
+pub fn large_char_vocab() -> Vec<char> {
+    let mut chars: Vec<char> = vec!['\n', '\t'];
+    chars.extend((32u8..=126).map(|b| b as char));
+    chars.extend((0x0900u32..=0x097F).filter_map(char::from_u32));
+    chars.sort();
+    chars.dedup();
+    chars
+}
+
 pub fn encode(text: &str, vocab: &[char]) -> Vec<f64> {
     text.chars()
         .filter_map(|c| vocab.iter().position(|v| *v == c).map(|i| i as f64))
@@ -175,6 +187,11 @@ fn vrelu(a: &Var) -> Var {
     op(x.max(0.0), vec![(a.clone(), if x > 0.0 { 1.0 } else { 0.0 })])
 }
 
+fn vsum(items: Vec<Var>) -> Var {
+    let data: f64 = items.iter().map(|v| v.borrow().data).sum();
+    op(data, items.into_iter().map(|v| (v, 1.0)).collect())
+}
+
 fn backward(root: &Var) {
     fn topo(node: &Var, seen: &mut HashSet<usize>, order: &mut Vec<Var>) {
         let ptr = Rc::as_ptr(node) as usize;
@@ -225,14 +242,22 @@ impl Rng {
     }
 }
 
-const CTX: usize = 12;
-const EMB: usize = 16;
-const HID: usize = 32;
+pub struct TransformerConfig {
+    pub emb_dim: usize,
+    pub heads: usize,
+    pub layers: usize,
+    pub context: usize,
+}
 
-struct Transformer {
-    vocab: Vec<char>,
-    tok_emb: Vec<Vec<Var>>,
-    pos_emb: Vec<Vec<Var>>,
+impl Default for TransformerConfig {
+    fn default() -> Self {
+        // Bigger than the original 16-dimensional embeddings:
+        // 32-dim embeddings, 4 attention heads, 2 transformer layers.
+        TransformerConfig { emb_dim: 32, heads: 4, layers: 2, context: 16 }
+    }
+}
+
+struct Layer {
     wq: Vec<Vec<Var>>,
     wk: Vec<Vec<Var>>,
     wv: Vec<Vec<Var>>,
@@ -241,134 +266,180 @@ struct Transformer {
     b1: Vec<Var>,
     w2: Vec<Vec<Var>>,
     b2: Vec<Var>,
+    ln1_g: Vec<Var>,
+    ln1_b: Vec<Var>,
+    ln2_g: Vec<Var>,
+    ln2_b: Vec<Var>,
+}
+
+struct Transformer {
+    vocab: Vec<char>,
+    cfg: TransformerConfig,
+    tok_emb: Vec<Vec<Var>>,
+    pos_emb: Vec<Vec<Var>>,
+    layers: Vec<Layer>,
     head: Vec<Vec<Var>>,
     loss: f64,
 }
 
+fn proj(xs: &[Vec<Var>], w: &[Vec<Var>]) -> Vec<Vec<Var>> {
+    xs.iter()
+        .map(|x| {
+            (0..w[0].len())
+                .map(|j| vsum((0..x.len()).map(|i| vmul(&x[i], &w[i][j])).collect()))
+                .collect()
+        })
+        .collect()
+}
+
+fn layer_norm(xs: &[Vec<Var>], gain: &[Var], bias: &[Var]) -> Vec<Vec<Var>> {
+    xs.iter()
+        .map(|x| {
+            let n = x.len() as f64;
+            let mean = vscale(&vsum(x.to_vec()), 1.0 / n);
+            let variance = vscale(
+                &vsum(x.iter().map(|v| { let d = vadd(v, &vscale(&mean, -1.0)); vmul(&d, &d) }).collect()),
+                1.0 / n,
+            );
+            // inv_std = (variance + eps)^-0.5 via exp(-0.5 * log(variance + eps))
+            let inv_std = vexp(&vscale(&vlog(&vadd(&variance, &var(1e-5))), -0.5));
+            x.iter()
+                .enumerate()
+                .map(|(j, v)| {
+                    let normed = vmul(&vadd(v, &vscale(&mean, -1.0)), &inv_std);
+                    vadd(&vmul(&normed, &gain[j]), &bias[j])
+                })
+                .collect()
+        })
+        .collect()
+}
+
 impl Transformer {
-    fn new(text: &str) -> Self {
-        let vocab = char_vocab(text);
+    fn new(text: &str, cfg: TransformerConfig) -> Self {
+        // Large character vocabulary, plus any extra characters in the text.
+        let mut vocab = large_char_vocab();
+        for c in text.chars() {
+            if !vocab.contains(&c) {
+                vocab.push(c);
+            }
+        }
         let v = vocab.len();
+        let emb = cfg.emb_dim;
+        let hid = emb * 2;
         let mut rng = Rng(0x9E3779B97F4A7C15);
         let mat = |rng: &mut Rng, rows: usize, cols: usize, s: f64| -> Vec<Vec<Var>> {
             (0..rows).map(|_| (0..cols).map(|_| rng.weight(s)).collect()).collect()
         };
+        let mut layers = Vec::new();
+        for _ in 0..cfg.layers {
+            layers.push(Layer {
+                wq: mat(&mut rng, emb, emb, 0.15),
+                wk: mat(&mut rng, emb, emb, 0.15),
+                wv: mat(&mut rng, emb, emb, 0.15),
+                wo: mat(&mut rng, emb, emb, 0.15),
+                w1: mat(&mut rng, emb, hid, 0.15),
+                b1: (0..hid).map(|_| var(0.0)).collect(),
+                w2: mat(&mut rng, hid, emb, 0.15),
+                b2: (0..emb).map(|_| var(0.0)).collect(),
+                ln1_g: (0..emb).map(|_| var(1.0)).collect(),
+                ln1_b: (0..emb).map(|_| var(0.0)).collect(),
+                ln2_g: (0..emb).map(|_| var(1.0)).collect(),
+                ln2_b: (0..emb).map(|_| var(0.0)).collect(),
+            });
+        }
         Transformer {
-            tok_emb: mat(&mut rng, v, EMB, 0.3),
-            pos_emb: mat(&mut rng, CTX, EMB, 0.1),
-            wq: mat(&mut rng, EMB, EMB, 0.2),
-            wk: mat(&mut rng, EMB, EMB, 0.2),
-            wv: mat(&mut rng, EMB, EMB, 0.2),
-            wo: mat(&mut rng, EMB, EMB, 0.2),
-            w1: mat(&mut rng, EMB, HID, 0.2),
-            b1: (0..HID).map(|_| var(0.0)).collect(),
-            w2: mat(&mut rng, HID, EMB, 0.2),
-            b2: (0..EMB).map(|_| var(0.0)).collect(),
-            head: mat(&mut rng, EMB, v, 0.2),
+            tok_emb: mat(&mut rng, v, emb, 0.3),
+            pos_emb: mat(&mut rng, cfg.context, emb, 0.1),
+            head: mat(&mut rng, emb, v, 0.15),
+            layers,
             vocab,
+            cfg,
             loss: 0.0,
         }
     }
 
     fn params(&self) -> Vec<Var> {
         let mut out = Vec::new();
-        for m in [&self.tok_emb, &self.pos_emb, &self.wq, &self.wk, &self.wv, &self.wo, &self.w1, &self.w2, &self.head] {
+        for m in [&self.tok_emb, &self.pos_emb, &self.head] {
             for row in m {
                 out.extend(row.iter().cloned());
             }
         }
-        out.extend(self.b1.iter().cloned());
-        out.extend(self.b2.iter().cloned());
+        for layer in &self.layers {
+            for m in [&layer.wq, &layer.wk, &layer.wv, &layer.wo, &layer.w1, &layer.w2] {
+                for row in m {
+                    out.extend(row.iter().cloned());
+                }
+            }
+            for v in [&layer.b1, &layer.b2, &layer.ln1_g, &layer.ln1_b, &layer.ln2_g, &layer.ln2_b] {
+                out.extend(v.iter().cloned());
+            }
+        }
         out
     }
 
     fn forward(&self, ids: &[usize]) -> Vec<Var> {
-        // Embeddings + positions
+        let emb = self.cfg.emb_dim;
+        let heads = self.cfg.heads.max(1);
+        let head_dim = (emb / heads).max(1);
         let mut xs: Vec<Vec<Var>> = ids
             .iter()
             .enumerate()
             .map(|(pos, id)| {
-                (0..EMB).map(|j| vadd(&self.tok_emb[*id][j], &self.pos_emb[pos][j])).collect()
+                (0..emb).map(|j| vadd(&self.tok_emb[*id][j], &self.pos_emb[pos][j])).collect()
             })
             .collect();
-        let proj = |xs: &[Vec<Var>], w: &[Vec<Var>]| -> Vec<Vec<Var>> {
-            xs.iter()
-                .map(|x| {
-                    (0..w[0].len())
-                        .map(|j| {
-                            let mut acc = var(0.0);
-                            for i in 0..x.len() {
-                                acc = vadd(&acc, &vmul(&x[i], &w[i][j]));
-                            }
-                            acc
+        for layer in &self.layers {
+            // Multi-head causal self-attention with pre-layer-norm
+            let normed = layer_norm(&xs, &layer.ln1_g, &layer.ln1_b);
+            let q = proj(&normed, &layer.wq);
+            let k = proj(&normed, &layer.wk);
+            let v = proj(&normed, &layer.wv);
+            let scale = 1.0 / (head_dim as f64).sqrt();
+            let mut attn_out: Vec<Vec<Var>> = Vec::new();
+            for t in 0..ids.len() {
+                let mut mixed = vec![var(0.0); emb];
+                for h in 0..heads {
+                    let offset = h * head_dim;
+                    let scores: Vec<Var> = (0..=t)
+                        .map(|s| {
+                            vscale(&vsum((0..head_dim).map(|j| vmul(&q[t][offset + j], &k[s][offset + j])).collect()), scale)
                         })
-                        .collect()
-                })
-                .collect()
-        };
-        // Single-head causal self-attention
-        let q = proj(&xs, &self.wq);
-        let k = proj(&xs, &self.wk);
-        let v = proj(&xs, &self.wv);
-        let scale = 1.0 / (EMB as f64).sqrt();
-        let mut attn_out: Vec<Vec<Var>> = Vec::new();
-        for t in 0..ids.len() {
-            let scores: Vec<Var> = (0..=t)
-                .map(|s| {
-                    let mut acc = var(0.0);
-                    for j in 0..EMB {
-                        acc = vadd(&acc, &vmul(&q[t][j], &k[s][j]));
+                        .collect();
+                    let max = scores.iter().map(|s| s.borrow().data).fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<Var> = scores.iter().map(|s| vexp(&vadd(s, &var(-max)))).collect();
+                    let denom = vsum(exps.clone());
+                    let inv = vexp(&vscale(&vlog(&denom), -1.0));
+                    let weights: Vec<Var> = exps.iter().map(|e| vmul(e, &inv)).collect();
+                    for j in 0..head_dim {
+                        mixed[offset + j] = vsum((0..=t).map(|s| vmul(&weights[s], &v[s][offset + j])).collect());
                     }
-                    vscale(&acc, scale)
-                })
+                }
+                attn_out.push(mixed);
+            }
+            let projected = proj(&attn_out, &layer.wo);
+            for t in 0..ids.len() {
+                for j in 0..emb {
+                    xs[t][j] = vadd(&xs[t][j], &projected[t][j]);
+                }
+            }
+            // Feed-forward MLP with pre-layer-norm and residual
+            let normed = layer_norm(&xs, &layer.ln2_g, &layer.ln2_b);
+            let hidden = proj(&normed, &layer.w1);
+            let hidden: Vec<Vec<Var>> = hidden
+                .iter()
+                .map(|row| row.iter().enumerate().map(|(j, h)| vrelu(&vadd(h, &layer.b1[j]))).collect())
                 .collect();
-            let max = scores.iter().map(|s| s.borrow().data).fold(f64::NEG_INFINITY, f64::max);
-            let exps: Vec<Var> = scores.iter().map(|s| vexp(&vadd(s, &var(-max)))).collect();
-            let mut denom = var(0.0);
-            for e in &exps {
-                denom = vadd(&denom, e);
-            }
-            let inv = vexp(&vscale(&vlog(&denom), -1.0));
-            let weights: Vec<Var> = exps.iter().map(|e| vmul(e, &inv)).collect();
-            let mixed: Vec<Var> = (0..EMB)
-                .map(|j| {
-                    let mut acc = var(0.0);
-                    for s in 0..=t {
-                        acc = vadd(&acc, &vmul(&weights[s], &v[s][j]));
-                    }
-                    acc
-                })
-                .collect();
-            attn_out.push(mixed);
-        }
-        let projected = proj(&attn_out, &self.wo);
-        for t in 0..ids.len() {
-            for j in 0..EMB {
-                xs[t][j] = vadd(&xs[t][j], &projected[t][j]);
+            let ff = proj(&hidden, &layer.w2);
+            for t in 0..ids.len() {
+                for j in 0..emb {
+                    xs[t][j] = vadd(&xs[t][j], &vadd(&ff[t][j], &layer.b2[j]));
+                }
             }
         }
-        // Feed-forward MLP with residual
-        let hidden = proj(&xs, &self.w1);
-        let hidden: Vec<Vec<Var>> = hidden
-            .iter()
-            .map(|row| row.iter().enumerate().map(|(j, h)| vrelu(&vadd(h, &self.b1[j]))).collect())
-            .collect();
-        let ff = proj(&hidden, &self.w2);
-        for t in 0..ids.len() {
-            for j in 0..EMB {
-                xs[t][j] = vadd(&xs[t][j], &vadd(&ff[t][j], &self.b2[j]));
-            }
-        }
-        // Output head on last position
         let last = &xs[ids.len() - 1];
         (0..self.vocab.len())
-            .map(|j| {
-                let mut acc = var(0.0);
-                for i in 0..EMB {
-                    acc = vadd(&acc, &vmul(&last[i], &self.head[i][j]));
-                }
-                acc
-            })
+            .map(|j| vsum((0..emb).map(|i| vmul(&last[i], &self.head[i][j])).collect()))
             .collect()
     }
 
@@ -386,17 +457,13 @@ impl Transformer {
         let mut rng = Rng(12345);
         for step in 1..=steps {
             let start = (rng.next() * (ids.len() - 1) as f64) as usize;
-            let end = (start + CTX).min(ids.len() - 1);
+            let end = (start + self.cfg.context).min(ids.len() - 1);
             let context = &ids[start..end];
             let target = ids[end];
             let logits = self.forward(context);
             let max = logits.iter().map(|l| l.borrow().data).fold(f64::NEG_INFINITY, f64::max);
             let exps: Vec<Var> = logits.iter().map(|l| vexp(&vadd(l, &var(-max)))).collect();
-            let mut denom = var(0.0);
-            for e in &exps {
-                denom = vadd(&denom, e);
-            }
-            // Cross-entropy loss: -log p(target)
+            let denom = vsum(exps.clone());
             let logp = vadd(&vlog(&exps[target]), &vscale(&vlog(&denom), -1.0));
             let loss = vscale(&logp, -1.0);
             self.loss = loss.borrow().data;
@@ -404,7 +471,6 @@ impl Transformer {
                 p.borrow_mut().grad = 0.0;
             }
             backward(&loss);
-            // Adam optimizer
             let (b1, b2, eps) = (0.9, 0.999, 1e-8);
             for (i, p) in params.iter().enumerate() {
                 let g = p.borrow().grad.clamp(-5.0, 5.0);
@@ -428,7 +494,7 @@ impl Transformer {
         let mut rng = Rng(987654321);
         let temp = if temperature <= 0.0 { 0.8 } else { temperature };
         for _ in 0..count {
-            let start = ids.len().saturating_sub(CTX);
+            let start = ids.len().saturating_sub(self.cfg.context);
             let logits = self.forward(&ids[start..]);
             let values: Vec<f64> = logits.iter().map(|l| l.borrow().data / temp).collect();
             let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -457,7 +523,13 @@ thread_local! {
 
 /// Train a transformer language model on text. Returns [model_id, params, final_loss].
 pub fn train_transformer(text: &str, steps: usize) -> (usize, usize, f64) {
-    let mut model = Transformer::new(text);
+    train_transformer_config(text, steps, TransformerConfig::default())
+}
+
+/// Train with a custom architecture: embedding dimension, attention heads,
+/// transformer layers, and context length. Bigger = smarter but slower.
+pub fn train_transformer_config(text: &str, steps: usize, cfg: TransformerConfig) -> (usize, usize, f64) {
+    let mut model = Transformer::new(text, cfg);
     model.train(text, steps, 0.01);
     let params = model.params().len();
     let loss = model.loss;
@@ -479,11 +551,222 @@ pub fn generate(id: usize, prompt: &str, count: usize, temperature: f64) -> Resu
     })
 }
 
-/// Returns [parameter_count, final_training_loss, vocabulary_size].
-pub fn model_info(id: usize) -> Result<(usize, f64, usize), String> {
+/// Returns [parameters, loss, vocab_size, emb_dim, heads, layers, context].
+pub fn model_info(id: usize) -> Result<(usize, f64, usize, usize, usize, usize, usize), String> {
     MODELS.with(|models| {
         let models = models.borrow();
         let model = models.get(&id).ok_or(format!("model {id} not found"))?;
-        Ok((model.params().len(), model.loss, model.vocab.len()))
+        Ok((model.params().len(), model.loss, model.vocab.len(), model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context))
     })
+}
+
+// ---------------- Large-scale dataset pipeline ----------------
+/// Load a text dataset from a file (streamed by the OS, returned as text).
+pub fn load_dataset(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("cannot load dataset {path}: {e}"))
+}
+
+/// Clean raw text: normalize whitespace, drop control characters.
+pub fn clean_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for c in text.chars() {
+        if c == '\n' {
+            out.push('\n');
+            last_space = false;
+        } else if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+            }
+            last_space = true;
+        } else if !c.is_control() {
+            out.push(c);
+            last_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Dataset statistics: [characters, words, lines, unique_characters].
+pub fn dataset_stats(text: &str) -> (usize, usize, usize, usize) {
+    (
+        text.chars().count(),
+        word_tokenize(text).len(),
+        text.lines().count(),
+        char_vocab(text).len(),
+    )
+}
+
+/// Split a dataset into [train, test] by ratio (0.0-1.0 for train).
+pub fn split_dataset(text: &str, train_ratio: f64) -> (String, String) {
+    let chars: Vec<char> = text.chars().collect();
+    let cut = ((chars.len() as f64) * train_ratio.clamp(0.0, 1.0)) as usize;
+    (
+        chars[..cut].iter().collect(),
+        chars[cut..].iter().collect(),
+    )
+}
+
+/// Chunk a dataset into fixed-size training sequences (batches of text).
+pub fn batches(text: &str, chunk_size: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let size = chunk_size.max(1);
+    chars.chunks(size).map(|c| c.iter().collect()).collect()
+}
+
+// ---------------- Production checkpoint save / load ----------------
+fn register_model(model: Transformer) -> usize {
+    let id = NEXT_ID.with(|next| {
+        let id = *next.borrow();
+        *next.borrow_mut() += 1;
+        id
+    });
+    MODELS.with(|models| models.borrow_mut().insert(id, model));
+    id
+}
+
+/// Save a model checkpoint: architecture, vocabulary, loss, and all weights.
+pub fn save_model(id: usize, path: &str) -> Result<usize, String> {
+    MODELS.with(|models| {
+        let models = models.borrow();
+        let model = models.get(&id).ok_or(format!("model {id} not found"))?;
+        let mut out = String::new();
+        out.push_str("PORTEX-CHECKPOINT v1\n");
+        out.push_str(&format!(
+            "config {} {} {} {}\n",
+            model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context
+        ));
+        out.push_str(&format!("loss {}\n", model.loss));
+        let codes: Vec<String> = model.vocab.iter().map(|c| (*c as u32).to_string()).collect();
+        out.push_str(&format!("vocab {}\n", codes.join(" ")));
+        let weights: Vec<String> = model
+            .params()
+            .iter()
+            .map(|p| format!("{:.10}", p.borrow().data))
+            .collect();
+        out.push_str(&format!("weights {}\n", weights.join(" ")));
+        std::fs::write(path, &out).map_err(|e| format!("cannot save checkpoint {path}: {e}"))?;
+        Ok(out.len())
+    })
+}
+
+/// Load a checkpoint saved by save_model. Returns the new model id.
+pub fn load_model(path: &str) -> Result<usize, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot load checkpoint {path}: {e}"))?;
+    let mut lines = content.lines();
+    if lines.next() != Some("PORTEX-CHECKPOINT v1") {
+        return Err("not a Portex checkpoint file".into());
+    }
+    let mut cfg = TransformerConfig::default();
+    let mut loss = 0.0;
+    let mut vocab: Vec<char> = Vec::new();
+    let mut weights: Vec<f64> = Vec::new();
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("config ") {
+            let nums: Vec<usize> = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+            if nums.len() == 4 {
+                cfg = TransformerConfig { emb_dim: nums[0], heads: nums[1], layers: nums[2], context: nums[3] };
+            }
+        } else if let Some(rest) = line.strip_prefix("loss ") {
+            loss = rest.trim().parse().unwrap_or(0.0);
+        } else if let Some(rest) = line.strip_prefix("vocab ") {
+            vocab = rest
+                .split_whitespace()
+                .filter_map(|n| n.parse::<u32>().ok())
+                .filter_map(char::from_u32)
+                .collect();
+        } else if let Some(rest) = line.strip_prefix("weights ") {
+            weights = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        }
+    }
+    if vocab.is_empty() || weights.is_empty() {
+        return Err("checkpoint is missing vocabulary or weights".into());
+    }
+    let seed_text: String = vocab.iter().collect();
+    let mut model = Transformer::new(&seed_text, cfg);
+    model.vocab = vocab;
+    // Rebuild embedding/head rows if vocabulary size differs from seed build.
+    let params = model.params();
+    if params.len() != weights.len() {
+        return Err(format!(
+            "checkpoint weight count {} does not match architecture {}",
+            weights.len(),
+            params.len()
+        ));
+    }
+    for (param, value) in params.iter().zip(weights.iter()) {
+        param.borrow_mut().data = *value;
+    }
+    model.loss = loss;
+    Ok(register_model(model))
+}
+
+// ---------------- Distributed training (data parallel) ----------------
+/// Data-parallel distributed training: the dataset is split across worker
+/// threads, each worker trains a replica of the model on its shard, and the
+/// weights are averaged (federated averaging) into one final model.
+/// Returns [model_id, parameters, average_worker_loss].
+pub fn train_distributed(
+    text: &str,
+    steps: usize,
+    workers: usize,
+    cfg: TransformerConfig,
+) -> (usize, usize, f64) {
+    let workers = workers.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let shard_size = (chars.len() / workers).max(1);
+    let shards: Vec<String> = (0..workers)
+        .map(|i| {
+            let start = (i * shard_size).min(chars.len());
+            let end = if i + 1 == workers { chars.len() } else { ((i + 1) * shard_size).min(chars.len()) };
+            let shard: String = chars[start..end].iter().collect();
+            if shard.trim().is_empty() { text.to_string() } else { shard }
+        })
+        .collect();
+    let results: Vec<(Vec<f64>, f64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = shards
+            .iter()
+            .map(|shard| {
+                let cfg = TransformerConfig {
+                    emb_dim: cfg.emb_dim,
+                    heads: cfg.heads,
+                    layers: cfg.layers,
+                    context: cfg.context,
+                };
+                scope.spawn(move || {
+                    let mut model = Transformer::new(shard, cfg);
+                    model.train(shard, steps, 0.01);
+                    let weights: Vec<f64> =
+                        model.params().iter().map(|p| p.borrow().data).collect();
+                    (weights, model.loss)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut model = Transformer::new(text, TransformerConfig {
+        emb_dim: cfg.emb_dim,
+        heads: cfg.heads,
+        layers: cfg.layers,
+        context: cfg.context,
+    });
+    let params = model.params();
+    let avg_loss = if results.is_empty() {
+        0.0
+    } else {
+        results.iter().map(|(_, l)| l).sum::<f64>() / results.len() as f64
+    };
+    for (i, param) in params.iter().enumerate() {
+        let values: Vec<f64> = results
+            .iter()
+            .filter_map(|(weights, _)| weights.get(i).copied())
+            .collect();
+        if !values.is_empty() {
+            param.borrow_mut().data = values.iter().sum::<f64>() / values.len() as f64;
+        }
+    }
+    model.loss = avg_loss;
+    let count = params.len();
+    (register_model(model), count, avg_loss)
 }

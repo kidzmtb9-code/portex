@@ -243,7 +243,7 @@ fn vx_get_attr(t: Value, attr: &str) -> Value {
             ("string", "ascii_uppercase") => Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into()),
             ("string", "digits") => Value::Str("0123456789".into()),
             ("sys", "platform") => Value::Str(std::env::consts::OS.into()),
-            ("sys", "version") => Value::Str("Portex 0.8.0".into()),
+            ("sys", "version") => Value::Str("Portex 0.10.0".into()),
             ("sys", "argv") => Value::Array(std::env::args().map(Value::Str).collect()),
             ("os", "path") => Value::Module("os.path".into()),
             ("os", "name") => Value::Str(std::env::consts::OS.into()),
@@ -846,12 +846,22 @@ fn vx_module_extra(module: &str, method: &str, args: Vec<Value>) -> Value {
         ("ai", "mse") => Value::Num(ai::mse(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1]))),
         ("ai", "autograd") => { let (f, d) = ai::autograd_demo(vx_num_arg(&args, 0)); Value::Array(vec![Value::Num(f), Value::Num(d)]) }
         ("ai", "tokenize") => Value::Array(ai::word_tokenize(&vx_str_arg(&args, 0)).into_iter().map(Value::Str).collect()),
+        ("ai", "large_vocab") => Value::Array(ai::large_char_vocab().into_iter().map(|c| Value::Str(c.to_string())).collect()),
         ("ai", "vocab") => Value::Array(ai::char_vocab(&vx_str_arg(&args, 0)).into_iter().map(|c| Value::Str(c.to_string())).collect()),
         ("ai", "encode") => { let vocab = ai::char_vocab(&vx_str_arg(&args, 1)); Value::Array(ai::encode(&vx_str_arg(&args, 0), &vocab).into_iter().map(Value::Num).collect()) }
         ("ai", "decode") => { let vocab = ai::char_vocab(&vx_str_arg(&args, 1)); Value::Str(ai::decode(&vx_num_list(&args[0]), &vocab)) }
-        ("ai", "train_transformer") => { let (id, params, loss) = ai::train_transformer(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize); Value::Array(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)]) }
+        ("ai", "train_transformer") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 2 { vx_num_arg(&args, 2) as usize } else { 32 }, heads: if args.len() > 3 { vx_num_arg(&args, 3) as usize } else { 4 }, layers: if args.len() > 4 { vx_num_arg(&args, 4) as usize } else { 2 }, context: if args.len() > 5 { vx_num_arg(&args, 5) as usize } else { 16 } }; let (id, params, loss) = ai::train_transformer_config(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize, cfg); Value::Array(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)]) }
         ("ai", "generate") => Value::Str(ai::generate(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1), vx_num_arg(&args, 2) as usize, if args.len() > 3 { vx_num_arg(&args, 3) } else { 0.8 }).unwrap()),
-        ("ai", "model_info") => { let (params, loss, vocab) = ai::model_info(vx_num_arg(&args, 0) as usize).unwrap(); Value::Array(vec![Value::Num(params as f64), Value::Num(loss), Value::Num(vocab as f64)]) }
+        ("ai", "model_info") => { let (params, loss, vocab, emb, heads, layers, ctx) = ai::model_info(vx_num_arg(&args, 0) as usize).unwrap(); Value::Array(vec![Value::Num(params as f64), Value::Num(loss), Value::Num(vocab as f64), Value::Num(emb as f64), Value::Num(heads as f64), Value::Num(layers as f64), Value::Num(ctx as f64)]) }
+
+        ("ai", "load_dataset") => Value::Str(ai::load_dataset(&vx_str_arg(&args, 0)).unwrap()),
+        ("ai", "clean_text") => Value::Str(ai::clean_text(&vx_str_arg(&args, 0))),
+        ("ai", "dataset_stats") => { let (c, w, l, u) = ai::dataset_stats(&vx_str_arg(&args, 0)); Value::Array(vec![Value::Num(c as f64), Value::Num(w as f64), Value::Num(l as f64), Value::Num(u as f64)]) }
+        ("ai", "split_dataset") => { let (train, test) = ai::split_dataset(&vx_str_arg(&args, 0), vx_num_arg(&args, 1)); Value::Array(vec![Value::Str(train), Value::Str(test)]) }
+        ("ai", "batches") => Value::Array(ai::batches(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize).into_iter().map(Value::Str).collect()),
+        ("ai", "save_model") => Value::Num(ai::save_model(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1)).unwrap() as f64),
+        ("ai", "load_model") => Value::Num(ai::load_model(&vx_str_arg(&args, 0)).unwrap() as f64),
+        ("ai", "train_distributed") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 3 { vx_num_arg(&args, 3) as usize } else { 32 }, heads: if args.len() > 4 { vx_num_arg(&args, 4) as usize } else { 4 }, layers: if args.len() > 5 { vx_num_arg(&args, 5) as usize } else { 2 }, context: if args.len() > 6 { vx_num_arg(&args, 6) as usize } else { 16 } }; let (id, params, loss) = ai::train_distributed(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize, vx_num_arg(&args, 2) as usize, cfg); Value::Array(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)]) }
         _ => panic!("module '{module}' has no function '{method}'"),
     }
 }
