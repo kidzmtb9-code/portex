@@ -145,3 +145,14 @@ See `examples/ai.px`. This is a small educational model (thousands of parameters
 - **1D / 2D / 3D tensors** with flat contiguous storage: `ai.shape(t)`, `ai.broadcast_add(a, b)`, `ai.broadcast_mul(a, b)` (NumPy-style broadcasting, e.g. 2D + 1D, 3D + 2D), `ai.batch_matmul(a, b)` for batched 3D matrix multiplication.
 - **Numerical stability**: softmax subtracts the row maximum (`ai.softmax_nd` handles values like 1000+ safely), layer norm uses epsilon, cross-entropy uses the log-sum-exp trick, gradients are clamped during training.
 - **Gradient calculation for matrices**: `ai.gradient_matmul(a, b)`, `ai.gradient_relu(a)`, `ai.gradient_softmax(a, w)`, `ai.gradient_linear(x, w, b)`, `ai.clip_gradients(grad, max_norm)`, and `ai.gradient_check(a, b)` which verifies analytic gradients against finite differences (max diff ~2e-8 in the example).
+
+### LLM training engine (v0.12.0)
+
+- **Modern transformer**: multi-head causal self-attention, learned positional embeddings, pre-layer-normalization, and **SwiGLU feed-forward layers** (LLaMA-style `silu(gate) * up -> down`, no biases), all trained by backpropagation through the tensor autograd engine.
+- **Longer context windows**: context is configurable per model; `ai.train_engine` defaults to a 64-token context (pass a larger value for longer).
+- **Training engine** — `ai.train_engine(text, steps, batch_size, grad_accum_steps, lr, weight_decay, emb, heads, layers, context)`:
+  - mini-batching and **gradient accumulation** (gradients accumulate over `batch_size * grad_accum_steps` micro-batches before each optimizer step, simulating a larger batch),
+  - **AdamW optimizer** with decoupled weight decay,
+  - dataset loading/tokenization via the dataset pipeline (`load_dataset`, `clean_text`, `batches`, character tokenizer with the 225-char large vocabulary),
+  - **loss tracking**: `ai.loss_history(model)` returns the loss at every step; `ai.training_metrics(model)` returns `[first, last, best, average, steps]`.
+- Model checkpoints (`save_model` / `load_model`) work with the new architecture.

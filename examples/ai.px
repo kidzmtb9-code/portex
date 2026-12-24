@@ -74,3 +74,11 @@ print("loaded generated:", ai.generate(loaded, "pragyan ", 20, 0.7))
 dist = ai.train_distributed(text, 30, 2, 32, 4, 2, 16)
 print("distributed model:", dist[0], "params:", dist[1], "avg loss:", dist[2])
 print("distributed generated:", ai.generate(dist[0], "portex ", 20, 0.7))
+
+# LLM training engine: batching + gradient accumulation + AdamW + metrics
+# train_engine(text, steps, batch_size, grad_accum, lr, weight_decay, emb, heads, layers, context)
+engine = ai.train_engine(text, 100, 4, 2, 0.01, 0.01, 32, 4, 2, 64)
+print("engine model:", engine[0], "params:", engine[1], "final loss:", engine[2])
+print("metrics [first, last, best, avg, steps]:", ai.training_metrics(engine[0]))
+print("loss history length:", len(ai.loss_history(engine[0])))
+print("engine generated:", ai.generate(engine[0], "pragyan ", 40, 0.7))

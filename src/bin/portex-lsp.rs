@@ -557,7 +557,7 @@ fn main() {
                     ),
                     (
                         "serverInfo",
-                        obj(vec![("name", s("portex-lsp")), ("version", s("0.11.0"))]),
+                        obj(vec![("name", s("portex-lsp")), ("version", s("0.12.0"))]),
                     ),
                 ]),
             ),

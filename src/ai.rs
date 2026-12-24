@@ -259,6 +259,8 @@ enum TOp {
     SliceCols(TTensor, usize, usize),
     ConcatCols(Vec<TTensor>),
     CrossEntropy(TTensor, usize),
+    Silu(TTensor),
+    Mul(TTensor, TTensor),
 }
 
 struct TNode {
@@ -358,6 +360,20 @@ fn tconcat_cols(parts: Vec<TTensor>) -> TTensor {
     tnode(data, TOp::ConcatCols(parts))
 }
 
+fn tsilu(a: &TTensor) -> TTensor {
+    let data: Matrix = a.borrow().data.iter()
+        .map(|row| row.iter().map(|v| v / (1.0 + (-v).exp())).collect())
+        .collect();
+    tnode(data, TOp::Silu(a.clone()))
+}
+
+fn tmul(a: &TTensor, b: &TTensor) -> TTensor {
+    let data: Matrix = a.borrow().data.iter().zip(b.borrow().data.iter())
+        .map(|(ra, rb)| ra.iter().zip(rb.iter()).map(|(x, y)| x * y).collect())
+        .collect();
+    tnode(data, TOp::Mul(a.clone(), b.clone()))
+}
+
 fn tcross_entropy(logits: &TTensor, target: usize) -> TTensor {
     let row = &logits.borrow().data[0];
     let max = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -383,14 +399,15 @@ fn tbackward(root: &TTensor) {
         }
         let children: Vec<TTensor> = match &node.borrow().op {
             TOp::Leaf => Vec::new(),
-            TOp::Matmul(a, b) | TOp::Add(a, b) | TOp::AddBias(a, b) => vec![a.clone(), b.clone()],
+            TOp::Matmul(a, b) | TOp::Add(a, b) | TOp::AddBias(a, b) | TOp::Mul(a, b) => vec![a.clone(), b.clone()],
             TOp::Transpose(a)
             | TOp::Scale(a, _)
             | TOp::Relu(a)
             | TOp::Softmax(a)
             | TOp::Gather(a, _)
             | TOp::SliceCols(a, _, _)
-            | TOp::CrossEntropy(a, _) => vec![a.clone()],
+            | TOp::CrossEntropy(a, _)
+            | TOp::Silu(a) => vec![a.clone()],
             TOp::LayerNorm(x, g, b) => vec![x.clone(), g.clone(), b.clone()],
             TOp::ConcatCols(parts) => parts.clone(),
         };
@@ -507,6 +524,25 @@ fn tbackward(root: &TTensor) {
                     offset += width;
                 }
             }
+            TOp::Silu(a) => {
+                let ga: Matrix = a.borrow().data.iter().zip(grad.iter())
+                    .map(|(row, grow)| row.iter().zip(grow.iter()).map(|(v, g)| {
+                        let sig = 1.0 / (1.0 + (-v).exp());
+                        g * sig * (1.0 + v * (1.0 - sig))
+                    }).collect())
+                    .collect();
+                accumulate(&a, &ga);
+            }
+            TOp::Mul(a, b) => {
+                let ga: Matrix = b.borrow().data.iter().zip(grad.iter())
+                    .map(|(row, grow)| row.iter().zip(grow.iter()).map(|(v, g)| v * g).collect())
+                    .collect();
+                let gb: Matrix = a.borrow().data.iter().zip(grad.iter())
+                    .map(|(row, grow)| row.iter().zip(grow.iter()).map(|(v, g)| v * g).collect())
+                    .collect();
+                accumulate(&a, &ga);
+                accumulate(&b, &gb);
+            }
             TOp::CrossEntropy(logits, target) => {
                 let row = logits.borrow().data[0].clone();
                 let max = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -538,10 +574,9 @@ struct Layer {
     wk: TTensor,
     wv: TTensor,
     wo: TTensor,
-    w1: TTensor,
-    b1: TTensor,
-    w2: TTensor,
-    b2: TTensor,
+    w_gate: TTensor,
+    w_up: TTensor,
+    w_down: TTensor,
     ln1_g: TTensor,
     ln1_b: TTensor,
     ln2_g: TTensor,
@@ -556,6 +591,7 @@ struct Transformer {
     layers: Vec<Layer>,
     head: TTensor,
     loss: f64,
+    loss_history: Vec<f64>,
 }
 
 impl Transformer {
@@ -581,10 +617,9 @@ impl Transformer {
                 wk: mat(&mut rng, emb, emb, 0.15),
                 wv: mat(&mut rng, emb, emb, 0.15),
                 wo: mat(&mut rng, emb, emb, 0.15),
-                w1: mat(&mut rng, emb, hid, 0.15),
-                b1: vec_param(vec![0.0; hid]),
-                w2: mat(&mut rng, hid, emb, 0.15),
-                b2: vec_param(vec![0.0; emb]),
+                w_gate: mat(&mut rng, emb, hid, 0.15),
+                w_up: mat(&mut rng, emb, hid, 0.15),
+                w_down: mat(&mut rng, hid, emb, 0.15),
                 ln1_g: vec_param(vec![1.0; emb]),
                 ln1_b: vec_param(vec![0.0; emb]),
                 ln2_g: vec_param(vec![1.0; emb]),
@@ -599,6 +634,7 @@ impl Transformer {
             vocab,
             cfg,
             loss: 0.0,
+            loss_history: Vec::new(),
         }
     }
 
@@ -607,7 +643,7 @@ impl Transformer {
         for layer in &self.layers {
             out.extend([
                 layer.wq.clone(), layer.wk.clone(), layer.wv.clone(), layer.wo.clone(),
-                layer.w1.clone(), layer.b1.clone(), layer.w2.clone(), layer.b2.clone(),
+                layer.w_gate.clone(), layer.w_up.clone(), layer.w_down.clone(),
                 layer.ln1_g.clone(), layer.ln1_b.clone(), layer.ln2_g.clone(), layer.ln2_b.clone(),
             ]);
         }
@@ -668,8 +704,10 @@ impl Transformer {
             };
             xs = tadd(&xs, &tmatmul(&attn, &layer.wo));
             let normed = tlayernorm(&xs, &layer.ln2_g, &layer.ln2_b);
-            let hidden = trelu(&tadd_bias(&tmatmul(&normed, &layer.w1), &layer.b1));
-            xs = tadd(&xs, &tadd_bias(&tmatmul(&hidden, &layer.w2), &layer.b2));
+            // Modern SwiGLU feed-forward (LLaMA-style): silu(gate) * up, then down
+            let gate = tsilu(&tmatmul(&normed, &layer.w_gate));
+            let up = tmatmul(&normed, &layer.w_up);
+            xs = tadd(&xs, &tmatmul(&tmul(&gate, &up), &layer.w_down));
         }
         // Logits for the last position only
         let last = tslice_cols(&ttranspose(&xs), ids.len() - 1, ids.len());
@@ -677,6 +715,13 @@ impl Transformer {
     }
 
     fn train(&mut self, text: &str, steps: usize, lr: f64) {
+        self.train_engine(text, steps, 1, 1, lr, 0.01);
+    }
+
+    /// LLM training engine: mini-batching, gradient accumulation,
+    /// backpropagation through the tensor engine, AdamW optimizer
+    /// (decoupled weight decay), and loss/metric tracking per step.
+    fn train_engine(&mut self, text: &str, steps: usize, batch: usize, accum: usize, lr: f64, weight_decay: f64) {
         let ids: Vec<usize> = text
             .chars()
             .filter_map(|c| self.vocab.iter().position(|v| *v == c))
@@ -684,31 +729,44 @@ impl Transformer {
         if ids.len() < 2 {
             return;
         }
+        let batch = batch.max(1);
+        let accum = accum.max(1);
         let params = self.params();
         let mut m: Vec<Matrix> = params.iter().map(|p| zeros_like(&p.borrow().data)).collect();
         let mut vv: Vec<Matrix> = params.iter().map(|p| zeros_like(&p.borrow().data)).collect();
         let mut rng = Rng(12345);
+        self.loss_history.clear();
         for step in 1..=steps {
-            let start = (rng.next() * (ids.len() - 1) as f64) as usize;
-            let end = (start + self.cfg.context).min(ids.len() - 1);
-            let logits = self.forward(&ids[start..end]);
-            let loss = tcross_entropy(&logits, ids[end]);
-            self.loss = loss.borrow().data[0][0];
+            // Zero gradients once, then accumulate over micro-batches
             for param in &params {
                 let mut node = param.borrow_mut();
                 node.grad = zeros_like(&node.data);
             }
-            tbackward(&loss);
+            let mut step_loss = 0.0;
+            let micro_batches = batch * accum;
+            for _ in 0..micro_batches {
+                let start = (rng.next() * (ids.len() - 1) as f64) as usize;
+                let end = (start + self.cfg.context).min(ids.len() - 1);
+                let logits = self.forward(&ids[start..end]);
+                let loss = tcross_entropy(&logits, ids[end]);
+                step_loss += loss.borrow().data[0][0] / micro_batches as f64;
+                // Backpropagation: gradients accumulate into parameters
+                tbackward(&loss);
+            }
+            self.loss = step_loss;
+            self.loss_history.push(step_loss);
+            // AdamW update with decoupled weight decay
             let (b1, b2, eps) = (0.9, 0.999, 1e-8);
             for (i, param) in params.iter().enumerate() {
                 let mut node = param.borrow_mut();
                 for r in 0..node.data.len() {
                     for c in 0..node.data[r].len() {
-                        let g = node.grad[r][c].clamp(-5.0, 5.0);
+                        let g = (node.grad[r][c] / micro_batches as f64).clamp(-5.0, 5.0);
                         m[i][r][c] = b1 * m[i][r][c] + (1.0 - b1) * g;
                         vv[i][r][c] = b2 * vv[i][r][c] + (1.0 - b2) * g * g;
                         let m_hat = m[i][r][c] / (1.0 - b1.powi(step as i32));
                         let v_hat = vv[i][r][c] / (1.0 - b2.powi(step as i32));
+                        node.data[r][c] -= lr * weight_decay * node.data[r][c];
                         node.data[r][c] -= lr * m_hat / (v_hat.sqrt() + eps);
                     }
                 }
@@ -1233,4 +1291,45 @@ pub fn gradient_check(a: &Matrix, b: &Matrix) -> f64 {
         }
     }
     max_diff
+}
+
+/// Full LLM training engine entry point.
+/// train_engine(text, steps, batch_size, grad_accum_steps, lr, weight_decay)
+/// Returns [model_id, parameters, final_loss] and records loss history.
+pub fn train_engine_api(
+    text: &str,
+    steps: usize,
+    batch: usize,
+    accum: usize,
+    lr: f64,
+    weight_decay: f64,
+    cfg: TransformerConfig,
+) -> (usize, usize, f64) {
+    let mut model = Transformer::new(text, cfg);
+    model.train_engine(text, steps, batch, accum, lr, weight_decay);
+    let params = model.param_count();
+    let loss = model.loss;
+    (register_model(model), params, loss)
+}
+
+/// Training metrics: loss at every step of the last training run.
+pub fn loss_history(id: usize) -> Result<Vec<f64>, String> {
+    MODELS.with(|models| {
+        let models = models.borrow();
+        let model = models.get(&id).ok_or(format!("model {id} not found"))?;
+        Ok(model.loss_history.clone())
+    })
+}
+
+/// Summary metrics: [first_loss, last_loss, best_loss, average_loss, steps]
+pub fn training_metrics(id: usize) -> Result<Vec<f64>, String> {
+    let history = loss_history(id)?;
+    if history.is_empty() {
+        return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+    let first = history[0];
+    let last = *history.last().unwrap();
+    let best = history.iter().cloned().fold(f64::INFINITY, f64::min);
+    let avg = history.iter().sum::<f64>() / history.len() as f64;
+    Ok(vec![first, last, best, avg, history.len() as f64])
 }
