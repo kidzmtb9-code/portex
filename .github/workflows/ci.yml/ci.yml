@@ -1,0 +1,28 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Version
+        run: ./target/release/portex --version
+      - name: Test suite
+        run: ./target/release/portex test
+      - name: Examples (interpreter)
+        run: |
+          for f in examples/*.px; do
+            [ "$f" = examples/ai.px ] && continue
+            ./target/release/portex run "$f" > /dev/null || exit 1
+          done
+      - name: Interpreter/compiler parity
+        run: |
+          for f in examples/hello.px examples/fibonacci.px examples/classes.px tests/language.px; do
+            ./target/release/portex run "$f" > /tmp/interp.txt
+            ./target/release/portex build "$f" -o /tmp/compiled-prog
+            /tmp/compiled-prog > /tmp/compiled.txt
+            diff /tmp/interp.txt /tmp/compiled.txt || exit 1
+          done
