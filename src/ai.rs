@@ -584,7 +584,7 @@ struct Layer {
 }
 
 struct Transformer {
-    vocab: Vec<char>,
+    vocab: Vec<String>,
     cfg: TransformerConfig,
     tok_emb: TTensor,
     pos_emb: TTensor,
@@ -596,12 +596,17 @@ struct Transformer {
 
 impl Transformer {
     fn new(text: &str, cfg: TransformerConfig) -> Self {
-        let mut vocab = large_char_vocab();
+        let mut vocab: Vec<String> = large_char_vocab().into_iter().map(|c| c.to_string()).collect();
         for c in text.chars() {
-            if !vocab.contains(&c) {
-                vocab.push(c);
+            let token = c.to_string();
+            if !vocab.contains(&token) {
+                vocab.push(token);
             }
         }
+        Self::with_vocab(vocab, cfg)
+    }
+
+    fn with_vocab(vocab: Vec<String>, cfg: TransformerConfig) -> Self {
         let v = vocab.len();
         let emb = cfg.emb_dim;
         let hid = emb * 2;
@@ -724,8 +729,13 @@ impl Transformer {
     fn train_engine(&mut self, text: &str, steps: usize, batch: usize, accum: usize, lr: f64, weight_decay: f64) {
         let ids: Vec<usize> = text
             .chars()
-            .filter_map(|c| self.vocab.iter().position(|v| *v == c))
+            .filter_map(|c| self.vocab.iter().position(|v| v.chars().count() == 1 && v.starts_with(c)))
             .collect();
+        self.train_engine_ids(&ids, steps, batch, accum, lr, weight_decay);
+    }
+
+    fn train_engine_ids(&mut self, ids: &[usize], steps: usize, batch: usize, accum: usize, lr: f64, weight_decay: f64) {
+        let ids: Vec<usize> = ids.to_vec();
         if ids.len() < 2 {
             return;
         }
@@ -774,10 +784,34 @@ impl Transformer {
         }
     }
 
+    fn generate_ids(&self, prompt_ids: &[usize], count: usize, temperature: f64) -> Vec<usize> {
+        let mut ids: Vec<usize> = prompt_ids.to_vec();
+        if ids.is_empty() { ids.push(0); }
+        let mut rng = Rng(987654321);
+        let temp = if temperature <= 0.0 { 0.8 } else { temperature };
+        for _ in 0..count {
+            let start = ids.len().saturating_sub(self.cfg.context);
+            let logits = self.forward(&ids[start..]);
+            let values: Vec<f64> = logits.borrow().data[0].iter().map(|x| x / temp).collect();
+            let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = values.iter().map(|x| (x - max).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            let mut pick = rng.next() * sum;
+            let mut chosen = 0;
+            for (i, e) in exps.iter().enumerate() {
+                pick -= e;
+                if pick <= 0.0 { chosen = i; break; }
+            }
+            ids.push(chosen);
+            if self.vocab.get(chosen).map(|t| t.as_str()) == Some("<EOS>") { break; }
+        }
+        ids
+    }
+
     fn generate(&self, prompt: &str, count: usize, temperature: f64) -> String {
         let mut ids: Vec<usize> = prompt
             .chars()
-            .filter_map(|c| self.vocab.iter().position(|v| *v == c))
+            .filter_map(|c| self.vocab.iter().position(|v| v.chars().count() == 1 && v.starts_with(c)))
             .collect();
         if ids.is_empty() {
             ids.push(0);
@@ -802,7 +836,7 @@ impl Transformer {
             }
             ids.push(chosen);
         }
-        ids.iter().filter_map(|i| self.vocab.get(*i)).collect()
+        ids.iter().filter_map(|i| self.vocab.get(*i)).cloned().collect::<Vec<_>>().join("")
     }
 }
 
@@ -928,8 +962,8 @@ pub fn save_model(id: usize, path: &str) -> Result<usize, String> {
             model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context
         ));
         out.push_str(&format!("loss {}\n", model.loss));
-        let codes: Vec<String> = model.vocab.iter().map(|c| (*c as u32).to_string()).collect();
-        out.push_str(&format!("vocab {}\n", codes.join(" ")));
+        let codes: Vec<String> = model.vocab.iter().map(|t| t.bytes().map(|b| format!("{b:02x}")).collect()).collect();
+        out.push_str(&format!("tokens {}\n", codes.join(" ")));
         let weights: Vec<String> = model
             .flat_weights()
             .iter()
@@ -951,7 +985,7 @@ pub fn load_model(path: &str) -> Result<usize, String> {
     }
     let mut cfg = TransformerConfig::default();
     let mut loss = 0.0;
-    let mut vocab: Vec<char> = Vec::new();
+    let mut vocab: Vec<String> = Vec::new();
     let mut weights: Vec<f64> = Vec::new();
     for line in lines {
         if let Some(rest) = line.strip_prefix("config ") {
@@ -961,11 +995,20 @@ pub fn load_model(path: &str) -> Result<usize, String> {
             }
         } else if let Some(rest) = line.strip_prefix("loss ") {
             loss = rest.trim().parse().unwrap_or(0.0);
+        } else if let Some(rest) = line.strip_prefix("tokens ") {
+            vocab = rest.split_whitespace().filter_map(|hex| {
+                let bytes: Vec<u8> = (0..hex.len() / 2)
+                    .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                    .collect();
+                String::from_utf8(bytes).ok()
+            }).collect();
         } else if let Some(rest) = line.strip_prefix("vocab ") {
+            // Old checkpoint format: vocabulary as character codes
             vocab = rest
                 .split_whitespace()
                 .filter_map(|n| n.parse::<u32>().ok())
                 .filter_map(char::from_u32)
+                .map(|c| c.to_string())
                 .collect();
         } else if let Some(rest) = line.strip_prefix("weights ") {
             weights = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
@@ -974,9 +1017,7 @@ pub fn load_model(path: &str) -> Result<usize, String> {
     if vocab.is_empty() || weights.is_empty() {
         return Err("checkpoint is missing vocabulary or weights".into());
     }
-    let seed_text: String = vocab.iter().collect();
-    let mut model = Transformer::new(&seed_text, cfg);
-    model.vocab = vocab;
+    let mut model = Transformer::with_vocab(vocab, cfg);
     // Rebuild embedding/head rows if vocabulary size differs from seed build.
     if model.param_count() != weights.len() {
         return Err(format!(
@@ -1349,8 +1390,8 @@ pub fn save_quantized(id: usize, path: &str) -> Result<usize, String> {
         out.push_str("PORTEX-QUANTIZED v1\n");
         out.push_str(&format!("config {} {} {} {}\n", model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context));
         out.push_str(&format!("loss {}\n", model.loss));
-        let codes: Vec<String> = model.vocab.iter().map(|c| (*c as u32).to_string()).collect();
-        out.push_str(&format!("vocab {}\n", codes.join(" ")));
+        let codes: Vec<String> = model.vocab.iter().map(|t| t.bytes().map(|b| format!("{b:02x}")).collect()).collect();
+        out.push_str(&format!("tokens {}\n", codes.join(" ")));
         out.push_str(&format!("scale {scale:.12}\n"));
         out.push_str("weights ");
         for w in &weights {
@@ -1373,7 +1414,7 @@ pub fn load_quantized(path: &str) -> Result<usize, String> {
     }
     let mut cfg = TransformerConfig::default();
     let mut loss = 0.0;
-    let mut vocab: Vec<char> = Vec::new();
+    let mut vocab: Vec<String> = Vec::new();
     let mut scale = 1.0;
     let mut weights: Vec<f64> = Vec::new();
     for line in lines {
@@ -1384,8 +1425,15 @@ pub fn load_quantized(path: &str) -> Result<usize, String> {
             }
         } else if let Some(rest) = line.strip_prefix("loss ") {
             loss = rest.trim().parse().unwrap_or(0.0);
+        } else if let Some(rest) = line.strip_prefix("tokens ") {
+            vocab = rest.split_whitespace().filter_map(|hex| {
+                let bytes: Vec<u8> = (0..hex.len() / 2)
+                    .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                    .collect();
+                String::from_utf8(bytes).ok()
+            }).collect();
         } else if let Some(rest) = line.strip_prefix("vocab ") {
-            vocab = rest.split_whitespace().filter_map(|n| n.parse::<u32>().ok()).filter_map(char::from_u32).collect();
+            vocab = rest.split_whitespace().filter_map(|n| n.parse::<u32>().ok()).filter_map(char::from_u32).map(|c| c.to_string()).collect();
         } else if let Some(rest) = line.strip_prefix("scale ") {
             scale = rest.trim().parse().unwrap_or(1.0);
         } else if let Some(rest) = line.strip_prefix("weights ") {
@@ -1399,9 +1447,7 @@ pub fn load_quantized(path: &str) -> Result<usize, String> {
     if vocab.is_empty() || weights.is_empty() {
         return Err("quantized checkpoint is missing vocabulary or weights".into());
     }
-    let seed_text: String = vocab.iter().collect();
-    let mut model = Transformer::new(&seed_text, cfg);
-    model.vocab = vocab;
+    let mut model = Transformer::with_vocab(vocab, cfg);
     if model.param_count() != weights.len() {
         return Err(format!("quantized weight count {} does not match architecture {}", weights.len(), model.param_count()));
     }
@@ -1416,7 +1462,7 @@ pub fn export_weights(id: usize, path: &str) -> Result<usize, String> {
         let models = models.borrow();
         let model = models.get(&id).ok_or(format!("model {id} not found"))?;
         let weights: Vec<String> = model.flat_weights().iter().map(|w| format!("{w:.8}")).collect();
-        let vocab: Vec<String> = model.vocab.iter().map(|c| (*c as u32).to_string()).collect();
+        let vocab: Vec<String> = model.vocab.iter().map(|t| format!("\"{}\"", t.bytes().map(|b| format!("{b:02x}")).collect::<String>())).collect();
         let json = format!(
             "{{\"format\":\"portex-weights\",\"version\":1,\"config\":{{\"emb_dim\":{},\"heads\":{},\"layers\":{},\"context\":{}}},\"loss\":{},\"vocab\":[{}],\"weights\":[{}]}}",
             model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context,
@@ -1451,14 +1497,27 @@ pub fn load_pretrained(path: &str) -> Result<usize, String> {
             .map(|inside| inside.split(',').filter_map(|n| n.trim().parse().ok()).collect())
             .unwrap_or_default()
     };
-    let vocab: Vec<char> = array("vocab").into_iter().filter_map(|n| char::from_u32(n as u32)).collect();
+    let vocab: Vec<String> = {
+        let hex_tokens: Vec<String> = content.split("\"vocab\":[\"").nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .map(|inside| inside.split(',').filter_map(|t| {
+                let hex = t.trim().trim_matches('"');
+                let bytes: Vec<u8> = (0..hex.len() / 2)
+                    .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                    .collect();
+                String::from_utf8(bytes).ok()
+            }).collect())
+            .unwrap_or_default();
+        if hex_tokens.is_empty() {
+            // Old format: vocabulary as character codes
+            array("vocab").into_iter().filter_map(|n| char::from_u32(n as u32)).map(|c| c.to_string()).collect()
+        } else { hex_tokens }
+    };
     let weights = array("weights");
     if vocab.is_empty() || weights.is_empty() || cfg.emb_dim == 0 {
         return Err("pretrained weights file is incomplete".into());
     }
-    let seed_text: String = vocab.iter().collect();
-    let mut model = Transformer::new(&seed_text, cfg);
-    model.vocab = vocab;
+    let mut model = Transformer::with_vocab(vocab, cfg);
     if model.param_count() != weights.len() {
         return Err(format!("pretrained weight count {} does not match architecture {}", weights.len(), model.param_count()));
     }
@@ -1474,7 +1533,7 @@ pub fn generate_topk(id: usize, prompt: &str, count: usize, temperature: f64, to
     MODELS.with(|models| {
         let models = models.borrow();
         let model = models.get(&id).ok_or(format!("model {id} not found"))?;
-        let mut ids: Vec<usize> = prompt.chars().filter_map(|c| model.vocab.iter().position(|v| *v == c)).collect();
+        let mut ids: Vec<usize> = prompt.chars().filter_map(|c| model.vocab.iter().position(|v| v.chars().count() == 1 && v.starts_with(c))).collect();
         if ids.is_empty() { ids.push(0); }
         let mut rng = Rng(246813579);
         let temp = if temperature <= 0.0 { 0.8 } else { temperature };
@@ -1500,7 +1559,7 @@ pub fn generate_topk(id: usize, prompt: &str, count: usize, temperature: f64, to
             }
             ids.push(chosen);
         }
-        Ok(ids.iter().filter_map(|i| model.vocab.get(*i)).collect())
+        Ok(ids.iter().filter_map(|i| model.vocab.get(*i)).cloned().collect::<Vec<_>>().join(""))
     })
 }
 
@@ -1509,4 +1568,271 @@ pub fn generate_topk(id: usize, prompt: &str, count: usize, temperature: f64, to
 pub fn device_info() -> String {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     format!("cpu ({cores} cores) - gpu backend not built yet")
+}
+
+// ---------------- Byte Pair Encoding (BPE) tokenizer ----------------
+/// Special tokens always at the start of the vocabulary.
+pub const BOS: &str = "<BOS>";
+pub const EOS: &str = "<EOS>";
+pub const UNK: &str = "<UNK>";
+
+#[derive(Clone)]
+pub struct BpeTokenizer {
+    pub tokens: Vec<String>,          // id -> token text
+    pub merges: Vec<(String, String)>, // merge rules in learned order
+}
+
+impl BpeTokenizer {
+    /// Train BPE vocabulary on text until vocab_size tokens (or no pairs left).
+    pub fn train(text: &str, vocab_size: usize) -> Self {
+        let mut tokens: Vec<String> = vec![BOS.into(), EOS.into(), UNK.into()];
+        let mut words: Vec<Vec<String>> = text
+            .split_whitespace()
+            .map(|w| {
+                let mut chars: Vec<String> = w.chars().map(|c| c.to_string()).collect();
+                chars.push("</w>".into());
+                chars
+            })
+            .collect();
+        for word in &words {
+            for symbol in word {
+                if !tokens.contains(symbol) {
+                    tokens.push(symbol.clone());
+                }
+            }
+        }
+        let mut merges = Vec::new();
+        while tokens.len() < vocab_size {
+            // Count adjacent pairs
+            let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+            for word in &words {
+                for pair in word.windows(2) {
+                    *counts.entry((pair[0].clone(), pair[1].clone())).or_insert(0) += 1;
+                }
+            }
+            let best = counts.into_iter().max_by(|a, b| {
+                a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))
+            });
+            let Some(((a, b), count)) = best else { break };
+            if count < 2 {
+                break;
+            }
+            let merged = format!("{a}{b}");
+            merges.push((a.clone(), b.clone()));
+            if !tokens.contains(&merged) {
+                tokens.push(merged.clone());
+            }
+            for word in words.iter_mut() {
+                let mut next = Vec::new();
+                let mut i = 0;
+                while i < word.len() {
+                    if i + 1 < word.len() && word[i] == a && word[i + 1] == b {
+                        next.push(merged.clone());
+                        i += 2;
+                    } else {
+                        next.push(word[i].clone());
+                        i += 1;
+                    }
+                }
+                *word = next;
+            }
+        }
+        BpeTokenizer { tokens, merges }
+    }
+
+    fn id_of(&self, token: &str) -> usize {
+        self.tokens.iter().position(|t| t == token).unwrap_or(2) // UNK
+    }
+
+    /// Encode text to token IDs, wrapped in BOS/EOS. Unknown characters -> UNK.
+    pub fn encode(&self, text: &str) -> Vec<usize> {
+        let mut ids = vec![self.id_of(BOS)];
+        for word in text.split_whitespace() {
+            let mut symbols: Vec<String> = word
+                .chars()
+                .map(|c| {
+                    let s = c.to_string();
+                    if self.tokens.contains(&s) { s } else { UNK.into() }
+                })
+                .collect();
+            symbols.push("</w>".into());
+            // Apply merges in learned order
+            for (a, b) in &self.merges {
+                let mut next = Vec::new();
+                let mut i = 0;
+                while i < symbols.len() {
+                    if i + 1 < symbols.len() && &symbols[i] == a && &symbols[i + 1] == b {
+                        next.push(format!("{a}{b}"));
+                        i += 2;
+                    } else {
+                        next.push(symbols[i].clone());
+                        i += 1;
+                    }
+                }
+                symbols = next;
+            }
+            for symbol in symbols {
+                ids.push(self.id_of(&symbol));
+            }
+        }
+        ids.push(self.id_of(EOS));
+        ids
+    }
+
+    /// Decode token IDs back to text. Special tokens are skipped,
+    /// UNK becomes the replacement character.
+    pub fn decode(&self, ids: &[usize]) -> String {
+        let mut out = String::new();
+        for id in ids {
+            match self.tokens.get(*id).map(|t| t.as_str()) {
+                Some(BOS) | Some(EOS) | None => {}
+                Some(UNK) => out.push('\u{FFFD}'),
+                Some(token) => out.push_str(&token.replace("</w>", " ")),
+            }
+        }
+        out.trim().to_string()
+    }
+
+    pub fn save(&self, path: &str) -> Result<usize, String> {
+        let mut out = String::from("PORTEX-BPE v1\n");
+        for token in &self.tokens {
+            out.push_str(&format!("token {}\n", token.bytes().map(|b| format!("{b:02x}")).collect::<String>()));
+        }
+        for (a, b) in &self.merges {
+            out.push_str(&format!(
+                "merge {} {}\n",
+                a.bytes().map(|x| format!("{x:02x}")).collect::<String>(),
+                b.bytes().map(|x| format!("{x:02x}")).collect::<String>()
+            ));
+        }
+        std::fs::write(path, &out).map_err(|e| format!("cannot save tokenizer {path}: {e}"))?;
+        Ok(out.len())
+    }
+
+    pub fn load(path: &str) -> Result<Self, String> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot load tokenizer {path}: {e}"))?;
+        let mut lines = content.lines();
+        if lines.next() != Some("PORTEX-BPE v1") {
+            return Err("not a Portex BPE tokenizer file".into());
+        }
+        let unhex = |hex: &str| -> String {
+            let bytes: Vec<u8> = (0..hex.len() / 2)
+                .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                .collect();
+            String::from_utf8(bytes).unwrap_or_default()
+        };
+        let mut tokens = Vec::new();
+        let mut merges = Vec::new();
+        for line in lines {
+            if let Some(rest) = line.strip_prefix("token ") {
+                tokens.push(unhex(rest.trim()));
+            } else if let Some(rest) = line.strip_prefix("merge ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() == 2 {
+                    merges.push((unhex(parts[0]), unhex(parts[1])));
+                }
+            }
+        }
+        if tokens.is_empty() {
+            return Err("tokenizer file has no tokens".into());
+        }
+        Ok(BpeTokenizer { tokens, merges })
+    }
+}
+
+thread_local! {
+    static TOKENIZERS: std::cell::RefCell<std::collections::HashMap<usize, BpeTokenizer>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static NEXT_TOKENIZER_ID: std::cell::RefCell<usize> = std::cell::RefCell::new(1);
+}
+
+fn register_tokenizer(tokenizer: BpeTokenizer) -> usize {
+    let id = NEXT_TOKENIZER_ID.with(|next| {
+        let id = *next.borrow();
+        *next.borrow_mut() += 1;
+        id
+    });
+    TOKENIZERS.with(|t| t.borrow_mut().insert(id, tokenizer));
+    id
+}
+
+pub fn train_tokenizer(text: &str, vocab_size: usize) -> (usize, usize) {
+    let tokenizer = BpeTokenizer::train(text, vocab_size);
+    let size = tokenizer.tokens.len();
+    (register_tokenizer(tokenizer), size)
+}
+
+pub fn tokenizer_encode(id: usize, text: &str) -> Result<Vec<usize>, String> {
+    TOKENIZERS.with(|t| {
+        let t = t.borrow();
+        let tokenizer = t.get(&id).ok_or(format!("tokenizer {id} not found"))?;
+        Ok(tokenizer.encode(text))
+    })
+}
+
+pub fn tokenizer_decode(id: usize, ids: &[usize]) -> Result<String, String> {
+    TOKENIZERS.with(|t| {
+        let t = t.borrow();
+        let tokenizer = t.get(&id).ok_or(format!("tokenizer {id} not found"))?;
+        Ok(tokenizer.decode(ids))
+    })
+}
+
+pub fn tokenizer_tokens(id: usize) -> Result<Vec<String>, String> {
+    TOKENIZERS.with(|t| {
+        let t = t.borrow();
+        let tokenizer = t.get(&id).ok_or(format!("tokenizer {id} not found"))?;
+        Ok(tokenizer.tokens.clone())
+    })
+}
+
+pub fn save_tokenizer(id: usize, path: &str) -> Result<usize, String> {
+    TOKENIZERS.with(|t| {
+        let t = t.borrow();
+        let tokenizer = t.get(&id).ok_or(format!("tokenizer {id} not found"))?;
+        tokenizer.save(path)
+    })
+}
+
+pub fn load_tokenizer(path: &str) -> Result<usize, String> {
+    Ok(register_tokenizer(BpeTokenizer::load(path)?))
+}
+
+/// Train a transformer with the BPE tokenizer connected to the training
+/// engine: vocabulary = BPE tokens, training data = token IDs with BOS/EOS.
+pub fn train_engine_bpe(
+    text: &str,
+    tokenizer_id: usize,
+    steps: usize,
+    batch: usize,
+    accum: usize,
+    lr: f64,
+    weight_decay: f64,
+    cfg: TransformerConfig,
+) -> Result<(usize, usize, f64), String> {
+    let tokenizer = TOKENIZERS.with(|t| {
+        t.borrow().get(&tokenizer_id).cloned().ok_or(format!("tokenizer {tokenizer_id} not found"))
+    })?;
+    let ids = tokenizer.encode(text);
+    let mut model = Transformer::with_vocab(tokenizer.tokens.clone(), cfg);
+    model.train_engine_ids(&ids, steps, batch, accum, lr, weight_decay);
+    let params = model.param_count();
+    let loss = model.loss;
+    Ok((register_model(model), params, loss))
+}
+
+/// Generate text from a BPE model using token IDs, decoded by the tokenizer.
+pub fn generate_bpe(model_id: usize, tokenizer_id: usize, prompt: &str, count: usize, temperature: f64) -> Result<String, String> {
+    let tokenizer = TOKENIZERS.with(|t| {
+        t.borrow().get(&tokenizer_id).cloned().ok_or(format!("tokenizer {tokenizer_id} not found"))
+    })?;
+    MODELS.with(|models| {
+        let models = models.borrow();
+        let model = models.get(&model_id).ok_or(format!("model {model_id} not found"))?;
+        let mut prompt_ids = tokenizer.encode(prompt);
+        prompt_ids.retain(|id| tokenizer.tokens.get(*id).map(|t| t.as_str()) != Some(EOS));
+        let ids = model.generate_ids(&prompt_ids, count, temperature);
+        Ok(tokenizer.decode(&ids))
+    })
 }

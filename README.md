@@ -164,3 +164,12 @@ See `examples/ai.px`. This is a small educational model (thousands of parameters
 - **Efficient inference**: `ai.generate_topk(model, prompt, count, temperature, top_k)` — top-k sampling with repetition penalty for cleaner decoding.
 - **GPU acceleration (explored)**: `ai.device_info()` reports the compute device. Portex runs on CPU today (multi-core, distributed worker threads); a CUDA/Metal GPU backend needs a GPU machine to build and verify, so it is not claimed yet.
 - **Portex Chat**: `chat/index.html` is a ChatGPT-like interface with sidebar history, conversation memory, and typing indicator. It runs a small demo brain in the browser; connect a backend running your trained checkpoint for real model replies. Not deployed — deploy only on Pragyan's order.
+
+### BPE tokenizer (v0.14.0)
+
+- **Byte Pair Encoding**: `ai.train_tokenizer(text, vocab_size)` learns merge rules from your corpus (most frequent adjacent pair first, deterministic tie-breaking) and builds the vocabulary.
+- **Special tokens**: `<BOS>` (beginning), `<EOS>` (end), `<UNK>` (unknown) are always ids 0, 1, 2. Encoding wraps text in BOS/EOS; unknown characters become UNK and decode as `�`.
+- **Encode/decode**: `ai.tokenizer_encode(tok, text)` -> token IDs, `ai.tokenizer_decode(tok, ids)` -> text, `ai.tokenizer_tokens(tok)` lists the vocabulary. Round-trip tested: `"pragyan built portex"` -> `[0, 37, 50, 31, 1]` -> `"pragyan built portex"`.
+- **Save/load**: `ai.save_tokenizer(tok, path)` / `ai.load_tokenizer(path)` persist vocabulary + merges.
+- **Connected to the training engine**: `ai.train_engine_bpe(text, tok, steps, batch, grad_accum, lr, weight_decay)` trains the transformer on BPE token IDs (vocabulary = BPE tokens); `ai.generate_bpe(model, tok, prompt, count, temperature)` generates by token IDs, stops at EOS, and decodes through the tokenizer.
+- **Checkpoint compatibility**: checkpoints now store token vocabularies (hex), and old character-code checkpoints still load. BPE model checkpoints save/load and generate identically.

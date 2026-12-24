@@ -1167,7 +1167,7 @@ fn eval(expr: &Expr, env: &Rc<RefCell<Env>>) -> Result<Value, String> {
                         ("string", "ascii_uppercase") => Some(Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into())),
                         ("string", "digits") => Some(Value::Str("0123456789".into())),
                         ("sys", "platform") => Some(Value::Str(std::env::consts::OS.into())),
-                        ("sys", "version") => Some(Value::Str("Portex 0.13.0".into())),
+                        ("sys", "version") => Some(Value::Str("Portex 0.14.0".into())),
                         ("sys", "argv") => Some(Value::Array(Rc::new(RefCell::new(std::env::args().map(Value::Str).collect())))),
                         ("os", "path") => Some(Value::Module("os.path".into())),
                         ("os", "name") => Some(Value::Str(std::env::consts::OS.into())),
@@ -2227,6 +2227,15 @@ fn call_module(module: &str, method: &str, args: Vec<Value>) -> Result<Value, St
         ("ai", "load_pretrained") => Ok(Value::Num(ai::load_pretrained(&str_arg(&args, 0))? as f64)),
         ("ai", "generate_topk") => Ok(Value::Str(ai::generate_topk(num_arg(&args, 0) as usize, &str_arg(&args, 1), num_arg(&args, 2) as usize, if args.len() > 3 { num_arg(&args, 3) } else { 0.8 }, if args.len() > 4 { num_arg(&args, 4) as usize } else { 10 })?)),
         ("ai", "device_info") => Ok(Value::Str(ai::device_info())),
+
+        ("ai", "train_tokenizer") => { let (id, size) = ai::train_tokenizer(&str_arg(&args, 0), if args.len() > 1 { num_arg(&args, 1) as usize } else { 500 }); Ok(Value::Array(Rc::new(RefCell::new(vec![Value::Num(id as f64), Value::Num(size as f64)])))) }
+        ("ai", "tokenizer_encode") => Ok(Value::Array(Rc::new(RefCell::new(ai::tokenizer_encode(num_arg(&args, 0) as usize, &str_arg(&args, 1))?.into_iter().map(|n| Value::Num(n as f64)).collect())))),
+        ("ai", "tokenizer_decode") => Ok(Value::Str(ai::tokenizer_decode(num_arg(&args, 0) as usize, &num_list(&args[1]).into_iter().map(|n| n as usize).collect::<Vec<_>>())?)),
+        ("ai", "tokenizer_tokens") => Ok(Value::Array(Rc::new(RefCell::new(ai::tokenizer_tokens(num_arg(&args, 0) as usize)?.into_iter().map(Value::Str).collect())))),
+        ("ai", "save_tokenizer") => Ok(Value::Num(ai::save_tokenizer(num_arg(&args, 0) as usize, &str_arg(&args, 1))? as f64)),
+        ("ai", "load_tokenizer") => Ok(Value::Num(ai::load_tokenizer(&str_arg(&args, 0))? as f64)),
+        ("ai", "train_engine_bpe") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 8 { num_arg(&args, 8) as usize } else { 32 }, heads: if args.len() > 9 { num_arg(&args, 9) as usize } else { 4 }, layers: if args.len() > 10 { num_arg(&args, 10) as usize } else { 2 }, context: if args.len() > 11 { num_arg(&args, 11) as usize } else { 64 } }; let (id, params, loss) = ai::train_engine_bpe(&str_arg(&args, 0), num_arg(&args, 1) as usize, num_arg(&args, 2) as usize, if args.len() > 3 { num_arg(&args, 3) as usize } else { 4 }, if args.len() > 4 { num_arg(&args, 4) as usize } else { 2 }, if args.len() > 5 { num_arg(&args, 5) } else { 0.01 }, if args.len() > 6 { num_arg(&args, 6) } else { 0.01 }, cfg)?; Ok(Value::Array(Rc::new(RefCell::new(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)])))) }
+        ("ai", "generate_bpe") => Ok(Value::Str(ai::generate_bpe(num_arg(&args, 0) as usize, num_arg(&args, 1) as usize, &str_arg(&args, 2), num_arg(&args, 3) as usize, if args.len() > 4 { num_arg(&args, 4) } else { 0.8 })?)),
         _ => Err(format!("module '{module}' has no function '{method}'")),
     }
 }

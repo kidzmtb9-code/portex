@@ -243,7 +243,7 @@ fn vx_get_attr(t: Value, attr: &str) -> Value {
             ("string", "ascii_uppercase") => Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into()),
             ("string", "digits") => Value::Str("0123456789".into()),
             ("sys", "platform") => Value::Str(std::env::consts::OS.into()),
-            ("sys", "version") => Value::Str("Portex 0.13.0".into()),
+            ("sys", "version") => Value::Str("Portex 0.14.0".into()),
             ("sys", "argv") => Value::Array(std::env::args().map(Value::Str).collect()),
             ("os", "path") => Value::Module("os.path".into()),
             ("os", "name") => Value::Str(std::env::consts::OS.into()),
@@ -918,6 +918,15 @@ fn vx_module_extra(module: &str, method: &str, args: Vec<Value>) -> Value {
         ("ai", "load_pretrained") => Value::Num(ai::load_pretrained(&vx_str_arg(&args, 0)).unwrap() as f64),
         ("ai", "generate_topk") => Value::Str(ai::generate_topk(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1), vx_num_arg(&args, 2) as usize, if args.len() > 3 { vx_num_arg(&args, 3) } else { 0.8 }, if args.len() > 4 { vx_num_arg(&args, 4) as usize } else { 10 }).unwrap()),
         ("ai", "device_info") => Value::Str(ai::device_info()),
+
+        ("ai", "train_tokenizer") => { let (id, size) = ai::train_tokenizer(&vx_str_arg(&args, 0), if args.len() > 1 { vx_num_arg(&args, 1) as usize } else { 500 }); Value::Array(vec![Value::Num(id as f64), Value::Num(size as f64)]) }
+        ("ai", "tokenizer_encode") => Value::Array(ai::tokenizer_encode(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1)).unwrap().into_iter().map(|n| Value::Num(n as f64)).collect()),
+        ("ai", "tokenizer_decode") => Value::Str(ai::tokenizer_decode(vx_num_arg(&args, 0) as usize, &vx_num_list(&args[1]).into_iter().map(|n| n as usize).collect::<Vec<_>>()).unwrap()),
+        ("ai", "tokenizer_tokens") => Value::Array(ai::tokenizer_tokens(vx_num_arg(&args, 0) as usize).unwrap().into_iter().map(Value::Str).collect()),
+        ("ai", "save_tokenizer") => Value::Num(ai::save_tokenizer(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1)).unwrap() as f64),
+        ("ai", "load_tokenizer") => Value::Num(ai::load_tokenizer(&vx_str_arg(&args, 0)).unwrap() as f64),
+        ("ai", "train_engine_bpe") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 8 { vx_num_arg(&args, 8) as usize } else { 32 }, heads: if args.len() > 9 { vx_num_arg(&args, 9) as usize } else { 4 }, layers: if args.len() > 10 { vx_num_arg(&args, 10) as usize } else { 2 }, context: if args.len() > 11 { vx_num_arg(&args, 11) as usize } else { 64 } }; let (id, params, loss) = ai::train_engine_bpe(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize, vx_num_arg(&args, 2) as usize, if args.len() > 3 { vx_num_arg(&args, 3) as usize } else { 4 }, if args.len() > 4 { vx_num_arg(&args, 4) as usize } else { 2 }, if args.len() > 5 { vx_num_arg(&args, 5) } else { 0.01 }, if args.len() > 6 { vx_num_arg(&args, 6) } else { 0.01 }, cfg).unwrap(); Value::Array(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)]) }
+        ("ai", "generate_bpe") => Value::Str(ai::generate_bpe(vx_num_arg(&args, 0) as usize, vx_num_arg(&args, 1) as usize, &vx_str_arg(&args, 2), vx_num_arg(&args, 3) as usize, if args.len() > 4 { vx_num_arg(&args, 4) } else { 0.8 }).unwrap()),
         _ => panic!("module '{module}' has no function '{method}'"),
     }
 }
