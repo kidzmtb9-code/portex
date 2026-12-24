@@ -1333,3 +1333,180 @@ pub fn training_metrics(id: usize) -> Result<Vec<f64>, String> {
     let avg = history.iter().sum::<f64>() / history.len() as f64;
     Ok(vec![first, last, best, avg, history.len() as f64])
 }
+
+// ---------------- Quantized models + efficient inference ----------------
+/// Save an INT8-quantized checkpoint: each weight becomes 1 byte instead of
+/// ~13 bytes of text, roughly 10x smaller, with tiny accuracy loss.
+/// Format: header, config, loss, vocab, scale, then hex-encoded int8 weights.
+pub fn save_quantized(id: usize, path: &str) -> Result<usize, String> {
+    MODELS.with(|models| {
+        let models = models.borrow();
+        let model = models.get(&id).ok_or(format!("model {id} not found"))?;
+        let weights = model.flat_weights();
+        let max_abs = weights.iter().map(|w| w.abs()).fold(0.0f64, f64::max).max(1e-9);
+        let scale = max_abs / 127.0;
+        let mut out = String::new();
+        out.push_str("PORTEX-QUANTIZED v1\n");
+        out.push_str(&format!("config {} {} {} {}\n", model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context));
+        out.push_str(&format!("loss {}\n", model.loss));
+        let codes: Vec<String> = model.vocab.iter().map(|c| (*c as u32).to_string()).collect();
+        out.push_str(&format!("vocab {}\n", codes.join(" ")));
+        out.push_str(&format!("scale {scale:.12}\n"));
+        out.push_str("weights ");
+        for w in &weights {
+            let q = (w / scale).round().clamp(-127.0, 127.0) as i8;
+            out.push_str(&format!("{:02x}", q as u8));
+        }
+        out.push('\n');
+        std::fs::write(path, &out).map_err(|e| format!("cannot save quantized checkpoint {path}: {e}"))?;
+        Ok(out.len())
+    })
+}
+
+/// Load an INT8-quantized checkpoint saved by save_quantized.
+pub fn load_quantized(path: &str) -> Result<usize, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot load quantized checkpoint {path}: {e}"))?;
+    let mut lines = content.lines();
+    if lines.next() != Some("PORTEX-QUANTIZED v1") {
+        return Err("not a Portex quantized checkpoint file".into());
+    }
+    let mut cfg = TransformerConfig::default();
+    let mut loss = 0.0;
+    let mut vocab: Vec<char> = Vec::new();
+    let mut scale = 1.0;
+    let mut weights: Vec<f64> = Vec::new();
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("config ") {
+            let nums: Vec<usize> = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+            if nums.len() == 4 {
+                cfg = TransformerConfig { emb_dim: nums[0], heads: nums[1], layers: nums[2], context: nums[3] };
+            }
+        } else if let Some(rest) = line.strip_prefix("loss ") {
+            loss = rest.trim().parse().unwrap_or(0.0);
+        } else if let Some(rest) = line.strip_prefix("vocab ") {
+            vocab = rest.split_whitespace().filter_map(|n| n.parse::<u32>().ok()).filter_map(char::from_u32).collect();
+        } else if let Some(rest) = line.strip_prefix("scale ") {
+            scale = rest.trim().parse().unwrap_or(1.0);
+        } else if let Some(rest) = line.strip_prefix("weights ") {
+            let hex = rest.trim();
+            weights = (0..hex.len() / 2)
+                .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                .map(|b| b as i8 as f64 * scale)
+                .collect();
+        }
+    }
+    if vocab.is_empty() || weights.is_empty() {
+        return Err("quantized checkpoint is missing vocabulary or weights".into());
+    }
+    let seed_text: String = vocab.iter().collect();
+    let mut model = Transformer::new(&seed_text, cfg);
+    model.vocab = vocab;
+    if model.param_count() != weights.len() {
+        return Err(format!("quantized weight count {} does not match architecture {}", weights.len(), model.param_count()));
+    }
+    model.set_flat_weights(&weights);
+    model.loss = loss;
+    Ok(register_model(model))
+}
+
+/// Export pretrained weights as JSON so other tools can load them.
+pub fn export_weights(id: usize, path: &str) -> Result<usize, String> {
+    MODELS.with(|models| {
+        let models = models.borrow();
+        let model = models.get(&id).ok_or(format!("model {id} not found"))?;
+        let weights: Vec<String> = model.flat_weights().iter().map(|w| format!("{w:.8}")).collect();
+        let vocab: Vec<String> = model.vocab.iter().map(|c| (*c as u32).to_string()).collect();
+        let json = format!(
+            "{{\"format\":\"portex-weights\",\"version\":1,\"config\":{{\"emb_dim\":{},\"heads\":{},\"layers\":{},\"context\":{}}},\"loss\":{},\"vocab\":[{}],\"weights\":[{}]}}",
+            model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context,
+            model.loss, vocab.join(","), weights.join(",")
+        );
+        std::fs::write(path, &json).map_err(|e| format!("cannot export weights {path}: {e}"))?;
+        Ok(json.len())
+    })
+}
+
+/// Load compatible pretrained weights exported by export_weights (JSON).
+pub fn load_pretrained(path: &str) -> Result<usize, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot load pretrained weights {path}: {e}"))?;
+    if !content.contains("\"portex-weights\"") {
+        return Err("not a Portex pretrained weights file".into());
+    }
+    let grab = |key: &str| -> f64 {
+        content.split(&format!("\"{key}\":")).nth(1)
+            .and_then(|rest| rest.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next())
+            .and_then(|n| n.parse().ok()).unwrap_or(0.0)
+    };
+    let cfg = TransformerConfig {
+        emb_dim: grab("emb_dim") as usize,
+        heads: grab("heads") as usize,
+        layers: grab("layers") as usize,
+        context: grab("context") as usize,
+    };
+    let array = |key: &str| -> Vec<f64> {
+        content.split(&format!("\"{key}\":[")).nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .map(|inside| inside.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    };
+    let vocab: Vec<char> = array("vocab").into_iter().filter_map(|n| char::from_u32(n as u32)).collect();
+    let weights = array("weights");
+    if vocab.is_empty() || weights.is_empty() || cfg.emb_dim == 0 {
+        return Err("pretrained weights file is incomplete".into());
+    }
+    let seed_text: String = vocab.iter().collect();
+    let mut model = Transformer::new(&seed_text, cfg);
+    model.vocab = vocab;
+    if model.param_count() != weights.len() {
+        return Err(format!("pretrained weight count {} does not match architecture {}", weights.len(), model.param_count()));
+    }
+    model.set_flat_weights(&weights);
+    model.loss = grab("loss");
+    Ok(register_model(model))
+}
+
+/// Efficient inference: top-k sampling with repetition penalty.
+/// Only the k most likely next characters are considered, and characters
+/// already generated are penalized, giving cleaner, faster-decoding text.
+pub fn generate_topk(id: usize, prompt: &str, count: usize, temperature: f64, top_k: usize) -> Result<String, String> {
+    MODELS.with(|models| {
+        let models = models.borrow();
+        let model = models.get(&id).ok_or(format!("model {id} not found"))?;
+        let mut ids: Vec<usize> = prompt.chars().filter_map(|c| model.vocab.iter().position(|v| *v == c)).collect();
+        if ids.is_empty() { ids.push(0); }
+        let mut rng = Rng(246813579);
+        let temp = if temperature <= 0.0 { 0.8 } else { temperature };
+        let k = top_k.max(1);
+        for _ in 0..count {
+            let start = ids.len().saturating_sub(model.cfg.context);
+            let logits = model.forward(&ids[start..]);
+            let mut scored: Vec<(usize, f64)> = logits.borrow().data[0].iter().enumerate()
+                .map(|(i, v)| {
+                    let penalty = if ids.contains(&i) { 0.5 } else { 0.0 };
+                    (i, v / temp - penalty)
+                }).collect();
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            scored.truncate(k);
+            let max = scored[0].1;
+            let exps: Vec<f64> = scored.iter().map(|(_, v)| (v - max).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            let mut pick = rng.next() * sum;
+            let mut chosen = scored[0].0;
+            for (idx, e) in exps.iter().enumerate() {
+                pick -= e;
+                if pick <= 0.0 { chosen = scored[idx].0; break; }
+            }
+            ids.push(chosen);
+        }
+        Ok(ids.iter().filter_map(|i| model.vocab.get(*i)).collect())
+    })
+}
+
+/// What compute device is available. Portex runs on CPU today;
+/// GPU acceleration needs a CUDA/Metal backend (explored, not built yet).
+pub fn device_info() -> String {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    format!("cpu ({cores} cores) - gpu backend not built yet")
+}

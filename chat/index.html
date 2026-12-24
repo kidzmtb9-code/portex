@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Portex Chat</title>
+<style>
+  * { box-sizing: border-box; margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; height: 100vh; background: #0b1120; color: #e5e7eb; }
+  aside { width: 260px; background: #030712; padding: 16px; display: flex; flex-direction: column; gap: 12px; border-right: 1px solid #1f2937; }
+  aside h1 { font-size: 20px; background: linear-gradient(90deg,#f59e0b,#ea580c); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  aside p { font-size: 12px; color: #9ca3af; line-height: 1.5; }
+  button { background: linear-gradient(90deg,#f59e0b,#ea580c); color: #111827; border: 0; border-radius: 999px; padding: 10px 16px; font-weight: 700; cursor: pointer; }
+  button:hover { opacity: .9; }
+  #history { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .hist { padding: 8px 10px; border-radius: 10px; background: #111827; font-size: 13px; color: #d1d5db; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main { flex: 1; display: flex; flex-direction: column; }
+  #messages { flex: 1; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 16px; max-width: 860px; width: 100%; margin: 0 auto; }
+  .msg { display: flex; gap: 12px; line-height: 1.6; }
+  .avatar { width: 34px; height: 34px; border-radius: 50%; flex: none; display: grid; place-items: center; font-weight: 800; font-size: 13px; }
+  .user .avatar { background: #2563eb; color: white; }
+  .ai .avatar { background: linear-gradient(135deg,#f59e0b,#ea580c); color: #111827; }
+  .bubble { background: #111827; border: 1px solid #1f2937; padding: 12px 16px; border-radius: 16px; white-space: pre-wrap; }
+  .user .bubble { background: #1e3a8a; }
+  .typing span { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; margin-right: 4px; animation: blink 1s infinite; }
+  .typing span:nth-child(2) { animation-delay: .2s; } .typing span:nth-child(3) { animation-delay: .4s; }
+  @keyframes blink { 0%,100% { opacity: .2; } 50% { opacity: 1; } }
+  form { display: flex; gap: 10px; padding: 16px 24px 24px; max-width: 860px; width: 100%; margin: 0 auto; }
+  textarea { flex: 1; resize: none; background: #111827; color: #e5e7eb; border: 1px solid #374151; border-radius: 16px; padding: 14px 16px; font-size: 15px; outline: none; }
+  textarea:focus { border-color: #f59e0b; }
+  @media (max-width: 700px) { aside { display: none; } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Portex Chat</h1>
+  <p>ChatGPT-like interface for Portex AI models, built by Pragyan Basnet. This page runs a small demo brain in your browser; connect a Portex backend later for your trained model.</p>
+  <button id="newChat">+ New chat</button>
+  <div id="history"></div>
+  <p>Model: portex-demo · Context: conversation memory on</p>
+</aside>
+<main>
+  <div id="messages"></div>
+  <form id="form">
+    <textarea id="input" rows="2" placeholder="Message Portex Chat... (Enter to send)"></textarea>
+    <button type="submit">Send</button>
+  </form>
+</main>
+<script>
+const messagesEl = document.getElementById('messages');
+const historyEl = document.getElementById('history');
+const input = document.getElementById('input');
+let conversation = []; // conversation memory: [{role, text}]
+
+function addMessage(role, text) {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg ' + role;
+  wrap.innerHTML = '<div class="avatar">' + (role === 'user' ? 'You' : 'Px') + '</div><div class="bubble"></div>';
+  wrap.querySelector('.bubble').textContent = text;
+  messagesEl.appendChild(wrap);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return wrap;
+}
+
+// Small demo brain: answers about Portex + remembers the conversation.
+// Replace with a fetch() to your Portex backend when it is deployed.
+function demoBrain(text) {
+  const t = text.toLowerCase();
+  const turns = conversation.filter(m => m.role === 'user').length;
+  if (t.includes('hello') || t.includes('hi')) return "Hello! I'm Portex Chat, the interface for Pragyan's Portex AI. Ask me about Portex, training, or models.";
+  if (t.includes('portex')) return "Portex is Pragyan Basnet's own programming language: Python-like to write, compiled through Rust to native code. It has a built-in ai library with a transformer, tensor autograd, gradient accumulation, AdamW, checkpoints, and INT8 quantization.";
+  if (t.includes('train')) return "Training in Portex: ai.train_engine(text, steps, batch, grad_accum, lr, weight_decay) — with batching, gradient accumulation, AdamW, and loss tracking via ai.training_metrics(model).";
+  if (t.includes('who') && t.includes('you')) return "I'm the Portex Chat interface. Right now I run a small demo brain in your browser; the real Portex transformer model connects through a backend.";
+  if (t.includes('remember') || t.includes('conversation')) return "Yes — this chat keeps conversation memory. So far you have sent " + turns + " message(s) in this conversation.";
+  if (t.includes('gpu')) return "Portex runs on CPU today (multi-core + distributed worker threads). A GPU backend (CUDA/Metal) is the next big step and needs a machine with a GPU to build and test.";
+  return "I heard you: \"" + text + "\". My demo brain is small, but the full Portex model is trained with ai.train_engine and generates with ai.generate_topk. Try asking about Portex, training, or GPU.";
+}
+
+async function reply(text) {
+  const typing = addMessage('ai', '');
+  typing.querySelector('.bubble').innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+  await new Promise(r => setTimeout(r, 700));
+  const answer = demoBrain(text);
+  typing.querySelector('.bubble').textContent = answer;
+  conversation.push({ role: 'ai', text: answer });
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+document.getElementById('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  addMessage('user', text);
+  conversation.push({ role: 'user', text });
+  const hist = document.createElement('div');
+  hist.className = 'hist';
+  hist.textContent = text;
+  historyEl.prepend(hist);
+  await reply(text);
+});
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); document.getElementById('form').requestSubmit(); }
+});
+document.getElementById('newChat').addEventListener('click', () => {
+  conversation = [];
+  messagesEl.innerHTML = '';
+  addMessage('ai', 'New conversation started. How can Portex help you today?');
+});
+addMessage('ai', "Hello! I'm Portex Chat — a ChatGPT-like interface for Portex AI, with conversation memory. Ask me about Portex or training.");
+</script>
+</body>
+</html>

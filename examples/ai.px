@@ -82,3 +82,13 @@ print("engine model:", engine[0], "params:", engine[1], "final loss:", engine[2]
 print("metrics [first, last, best, avg, steps]:", ai.training_metrics(engine[0]))
 print("loss history length:", len(ai.loss_history(engine[0])))
 print("engine generated:", ai.generate(engine[0], "pragyan ", 40, 0.7))
+
+# Quantized model, pretrained weights, efficient inference
+print("device:", ai.device_info())
+print("quantized bytes:", ai.save_quantized(engine[0], "/tmp/portex-model-int8.pxq"))
+qmodel = ai.load_quantized("/tmp/portex-model-int8.pxq")
+print("quantized generated:", ai.generate(qmodel, "pragyan ", 40, 0.7))
+print("exported weight bytes:", ai.export_weights(engine[0], "/tmp/portex-weights.json"))
+pretrained = ai.load_pretrained("/tmp/portex-weights.json")
+print("pretrained info:", ai.model_info(pretrained))
+print("top-k generated:", ai.generate_topk(engine[0], "pragyan ", 40, 0.8, 5))

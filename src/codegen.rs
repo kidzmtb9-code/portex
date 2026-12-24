@@ -243,7 +243,7 @@ fn vx_get_attr(t: Value, attr: &str) -> Value {
             ("string", "ascii_uppercase") => Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into()),
             ("string", "digits") => Value::Str("0123456789".into()),
             ("sys", "platform") => Value::Str(std::env::consts::OS.into()),
-            ("sys", "version") => Value::Str("Portex 0.12.0".into()),
+            ("sys", "version") => Value::Str("Portex 0.13.0".into()),
             ("sys", "argv") => Value::Array(std::env::args().map(Value::Str).collect()),
             ("os", "path") => Value::Module("os.path".into()),
             ("os", "name") => Value::Str(std::env::consts::OS.into()),
@@ -911,6 +911,13 @@ fn vx_module_extra(module: &str, method: &str, args: Vec<Value>) -> Value {
         ("ai", "train_engine") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 6 { vx_num_arg(&args, 6) as usize } else { 32 }, heads: if args.len() > 7 { vx_num_arg(&args, 7) as usize } else { 4 }, layers: if args.len() > 8 { vx_num_arg(&args, 8) as usize } else { 2 }, context: if args.len() > 9 { vx_num_arg(&args, 9) as usize } else { 64 } }; let lr = if args.len() > 4 { vx_num_arg(&args, 4) } else { 0.01 }; let wd = if args.len() > 5 { vx_num_arg(&args, 5) } else { 0.01 }; let (id, params, loss) = ai::train_engine_api(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize, if args.len() > 2 { vx_num_arg(&args, 2) as usize } else { 4 }, if args.len() > 3 { vx_num_arg(&args, 3) as usize } else { 2 }, lr, wd, cfg); Value::Array(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)]) }
         ("ai", "loss_history") => Value::Array(ai::loss_history(vx_num_arg(&args, 0) as usize).unwrap().into_iter().map(Value::Num).collect()),
         ("ai", "training_metrics") => Value::Array(ai::training_metrics(vx_num_arg(&args, 0) as usize).unwrap().into_iter().map(Value::Num).collect()),
+
+        ("ai", "save_quantized") => Value::Num(ai::save_quantized(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1)) .unwrap() as f64),
+        ("ai", "load_quantized") => Value::Num(ai::load_quantized(&vx_str_arg(&args, 0)).unwrap() as f64),
+        ("ai", "export_weights") => Value::Num(ai::export_weights(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1)).unwrap() as f64),
+        ("ai", "load_pretrained") => Value::Num(ai::load_pretrained(&vx_str_arg(&args, 0)).unwrap() as f64),
+        ("ai", "generate_topk") => Value::Str(ai::generate_topk(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1), vx_num_arg(&args, 2) as usize, if args.len() > 3 { vx_num_arg(&args, 3) } else { 0.8 }, if args.len() > 4 { vx_num_arg(&args, 4) as usize } else { 10 }).unwrap()),
+        ("ai", "device_info") => Value::Str(ai::device_info()),
         _ => panic!("module '{module}' has no function '{method}'"),
     }
 }

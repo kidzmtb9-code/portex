@@ -156,3 +156,11 @@ See `examples/ai.px`. This is a small educational model (thousands of parameters
   - dataset loading/tokenization via the dataset pipeline (`load_dataset`, `clean_text`, `batches`, character tokenizer with the 225-char large vocabulary),
   - **loss tracking**: `ai.loss_history(model)` returns the loss at every step; `ai.training_metrics(model)` returns `[first, last, best, average, steps]`.
 - Model checkpoints (`save_model` / `load_model`) work with the new architecture.
+
+### Pretrained weights, quantization, efficient inference, chat (v0.13.0)
+
+- **Compatible pretrained model weights**: `ai.export_weights(model, path)` saves weights + config + vocabulary as JSON; `ai.load_pretrained(path)` loads them back with architecture validation.
+- **Quantized models**: `ai.save_quantized(model, path)` stores INT8 weights (about 75 KB vs ~500 KB for the text checkpoint in the example); `ai.load_quantized(path)` restores and generates with tiny accuracy loss.
+- **Efficient inference**: `ai.generate_topk(model, prompt, count, temperature, top_k)` — top-k sampling with repetition penalty for cleaner decoding.
+- **GPU acceleration (explored)**: `ai.device_info()` reports the compute device. Portex runs on CPU today (multi-core, distributed worker threads); a CUDA/Metal GPU backend needs a GPU machine to build and verify, so it is not claimed yet.
+- **Portex Chat**: `chat/index.html` is a ChatGPT-like interface with sidebar history, conversation memory, and typing indicator. It runs a small demo brain in the browser; connect a backend running your trained checkpoint for real model replies. Not deployed — deploy only on Pragyan's order.

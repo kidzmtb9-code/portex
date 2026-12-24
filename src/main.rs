@@ -1167,7 +1167,7 @@ fn eval(expr: &Expr, env: &Rc<RefCell<Env>>) -> Result<Value, String> {
                         ("string", "ascii_uppercase") => Some(Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into())),
                         ("string", "digits") => Some(Value::Str("0123456789".into())),
                         ("sys", "platform") => Some(Value::Str(std::env::consts::OS.into())),
-                        ("sys", "version") => Some(Value::Str("Portex 0.12.0".into())),
+                        ("sys", "version") => Some(Value::Str("Portex 0.13.0".into())),
                         ("sys", "argv") => Some(Value::Array(Rc::new(RefCell::new(std::env::args().map(Value::Str).collect())))),
                         ("os", "path") => Some(Value::Module("os.path".into())),
                         ("os", "name") => Some(Value::Str(std::env::consts::OS.into())),
@@ -2220,6 +2220,13 @@ fn call_module(module: &str, method: &str, args: Vec<Value>) -> Result<Value, St
         ("ai", "train_engine") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 6 { num_arg(&args, 6) as usize } else { 32 }, heads: if args.len() > 7 { num_arg(&args, 7) as usize } else { 4 }, layers: if args.len() > 8 { num_arg(&args, 8) as usize } else { 2 }, context: if args.len() > 9 { num_arg(&args, 9) as usize } else { 64 } }; let lr = if args.len() > 4 { num_arg(&args, 4) } else { 0.01 }; let wd = if args.len() > 5 { num_arg(&args, 5) } else { 0.01 }; let (id, params, loss) = ai::train_engine_api(&str_arg(&args, 0), num_arg(&args, 1) as usize, if args.len() > 2 { num_arg(&args, 2) as usize } else { 4 }, if args.len() > 3 { num_arg(&args, 3) as usize } else { 2 }, lr, wd, cfg); Ok(Value::Array(Rc::new(RefCell::new(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)])))) }
         ("ai", "loss_history") => Ok(Value::Array(Rc::new(RefCell::new(ai::loss_history(num_arg(&args, 0) as usize)?.into_iter().map(Value::Num).collect())))),
         ("ai", "training_metrics") => Ok(Value::Array(Rc::new(RefCell::new(ai::training_metrics(num_arg(&args, 0) as usize)?.into_iter().map(Value::Num).collect())))),
+
+        ("ai", "save_quantized") => Ok(Value::Num(ai::save_quantized(num_arg(&args, 0) as usize, &str_arg(&args, 1))? as f64)),
+        ("ai", "load_quantized") => Ok(Value::Num(ai::load_quantized(&str_arg(&args, 0))? as f64)),
+        ("ai", "export_weights") => Ok(Value::Num(ai::export_weights(num_arg(&args, 0) as usize, &str_arg(&args, 1))? as f64)),
+        ("ai", "load_pretrained") => Ok(Value::Num(ai::load_pretrained(&str_arg(&args, 0))? as f64)),
+        ("ai", "generate_topk") => Ok(Value::Str(ai::generate_topk(num_arg(&args, 0) as usize, &str_arg(&args, 1), num_arg(&args, 2) as usize, if args.len() > 3 { num_arg(&args, 3) } else { 0.8 }, if args.len() > 4 { num_arg(&args, 4) as usize } else { 10 })?)),
+        ("ai", "device_info") => Ok(Value::Str(ai::device_info())),
         _ => Err(format!("module '{module}' has no function '{method}'")),
     }
 }
