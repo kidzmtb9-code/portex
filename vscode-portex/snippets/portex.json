@@ -1,0 +1,1 @@
+{"For loop":{"body":["for $1 in $2 {","    $3","}"],"description":"For loop","prefix":"for"},"Function":{"body":["fn $1($2) {","    $3","}"],"description":"Portex function","prefix":"fn"},"If else":{"body":["if $1 {","    $2","} else {","    $3","}"],"description":"If else","prefix":"if"},"Print":{"body":["print($1)"],"description":"Print a value","prefix":"print"}}

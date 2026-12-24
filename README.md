@@ -1,0 +1,119 @@
+# Portex Programming Language
+
+Portex is a small programming language created by **Pragyan Basnet**.
+Written in Rust. Portex has an interpreter AND a compiler: the compiler turns
+Portex code into Rust code, then rustc turns that into a native executable.
+
+## Run or compile a Portex program
+```bash
+cargo run --release -- run examples/hello.px          # interpreter
+cargo run --release -- build examples/hello.px        # compile to native executable ./hello
+cargo run --release -- emit-rust examples/hello.px    # see generated Rust code
+```
+
+## Language guide (v0.7.0)
+
+Variables:
+```portex
+let name = "Pragyan"
+let score = 10
+score = score + 1
+print(name, score)
+```
+
+Conditions:
+```portex
+if score >= 10 {
+    print("great")
+} else {
+    print("keep practicing")
+}
+```
+
+Loops:
+```portex
+let i = 1
+while i <= 5 {
+    print(i)
+    i = i + 1
+}
+```
+
+Functions:
+```portex
+fn add(a, b) {
+    return a + b
+}
+print(add(3, 4))
+```
+
+Built-in functions: `print(...)`, `len("text")`, `str(value)`, `num("42")`.
+Comments start with `//` or `#`. File extension: `.px`.
+
+## Examples
+- `examples/hello.px`
+- `examples/fibonacci.px` (recursion)
+- `examples/fizzbuzz.px`
+
+Arrays and for loops (Python-like):
+```portex
+let skills = ["HTML", "CSS", "Rust"]
+push(skills, "Portex")
+for skill in skills {
+    print("I know", skill)
+}
+for n in range(1, 11) {
+    print(n)
+}
+```
+
+## Speed
+Portex is Python-like to write, but it compiles to native code through Rust.
+Fibonacci(25) test on this machine: Portex compiled about 0.010s,
+Python about 0.051s (roughly 5x faster on this test).
+
+## Ideas for v0.4
+User input, string methods, dictionaries, and a REPL.
+
+## Python-style Portex (v0.7.0)
+Portex accepts Python-style syntax: `def`, indentation blocks, `elif`,
+`True`/`False`/`None`, lists, dictionaries, methods like `append()` and
+`upper()`, and built-ins `input`, `type`, `int`, `float`, `abs`, `sum`,
+`min`, `max`, `len`, `range`, `print`. See `examples/python_style.px`.
+Unlike Python, Portex compiles to native code through Rust for speed.
+Not yet: classes, imports/modules, exceptions, generators, decorators,
+and Python's huge standard library. Those are roadmap items, added step by step.
+
+## Portex v0.7.0: classes and more Python features
+Classes with `__init__` and methods, `import math` / `import random` /
+`import time`, `try` / `except`, f-strings, and list comprehensions.
+See `examples/classes.px`. Still roadmap: inheritance, decorators,
+generators, file handling, and a bigger standard library.
+
+## Portex v0.7.0: even more Python features
+Inheritance, lambda, map/filter, sorted/reversed/enumerate/zip, slicing,
+`in` / `not in` / `is`, ternary expressions, break/continue/pass,
+augmented assignment (`+=`), generators with `yield`, file handling with
+`open` and `with`, `assert`, `raise`, decorators (interpreter),
+`import json` / `import os` / `import sys`, string `join` / `format`,
+tuples and set literals. See `examples/everything.px`.
+Python's full standard library (thousands of modules built over 30 years)
+cannot be copied in one step; Portex grows it module by module while
+compiling to native code for speed.
+
+## Portex v0.7.0: standard library + LSP server
+Libraries: math (full trig/log/factorial/gcd/lcm), random, time, json
+(dumps/loads), os + os.path, sys, string, datetime, collections.Counter,
+itertools, re, base64, csv, statistics, requests.get, pathlib, hashlib.
+`from math import sqrt` and `import itertools as it` work. More builtins
+(chr/ord/hex/bin/round/pow/any/all/set/tuple...) and string/list/dict
+methods. Single-quoted strings work too. See `examples/libraries.px`.
+
+LSP server: `portex-lsp` (Rust, `src/bin/portex-lsp.rs`) speaks the
+Language Server Protocol over stdio: diagnostics, completion (keywords,
+builtins, modules, your own functions/classes), hover docs,
+go-to-definition, and document symbols. The VS Code extension in
+`vscode-portex/` connects to it (set `portex.serverPath` if needed;
+run `npm install` in the extension folder for vscode-languageclient).
+
+Editor support for all IDEs lives in `editors/` (VS Code, Neovim, Emacs, Sublime Text, Helix, Zed, JetBrains, Kate) — one LSP server, every editor.

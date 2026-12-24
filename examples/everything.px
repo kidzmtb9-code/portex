@@ -1,0 +1,53 @@
+# Portex: more Python features
+import json
+import os
+
+class Animal:
+    def __init__(self, name):
+        self.name = name
+    def speak(self):
+        return self.name + " makes a sound"
+
+class Dog(Animal):
+    def speak(self):
+        return self.name + " says woof"
+
+dog = Dog("Rocky")
+print(dog.speak())
+
+numbers = [5, 2, 9, 1, 7]
+print("sorted", sorted(numbers))
+print("reversed", reversed(numbers))
+print("slice", numbers[1:3])
+print("doubled", list(map(lambda x: x * 2, numbers)))
+print("big", list(filter(lambda x: x > 4, numbers)))
+for pair in enumerate(["a", "b"]):
+    print(pair)
+print("zip", zip([1, 2], ["x", "y"]))
+print("in test", 9 in numbers, "z" not in "abc")
+print("ternary", "yes" if 5 > 3 else "no")
+
+total = 0
+for n in range(100):
+    if n == 5:
+        break
+    if n % 2 == 0:
+        continue
+    total += n
+print("total", total)
+
+def count_up(limit):
+    for n in range(limit):
+        yield n * 10
+print("generator", count_up(4))
+
+with open("/tmp/portex-note.txt", "w") as f:
+    f.write("Portex is faster than Python")
+with open("/tmp/portex-note.txt", "r") as f:
+    print("file:", f.read())
+
+print("join", "-".join(["Portex", "is", "fast"]))
+print("format", "Hello {}".format("Pragyan"))
+print("json", json.dumps({"lang": "Portex"}))
+assert 2 + 2 == 4
+print("assert passed")

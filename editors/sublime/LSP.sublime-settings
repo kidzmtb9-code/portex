@@ -1,0 +1,1 @@
+{"clients":{"portex-lsp":{"command":["portex-lsp"],"enabled":true,"languages":[{"languageId":"portex","scopes":["source.portex"],"syntaxes":["Packages/User/Portex.sublime-syntax"]}],"selector":"source.portex"}}}

@@ -1,0 +1,58 @@
+{
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "grammars": [
+      {
+        "language": "portex",
+        "path": "./syntaxes/portex.tmLanguage.json",
+        "scopeName": "source.portex"
+      }
+    ],
+    "languages": [
+      {
+        "aliases": [
+          "Portex",
+          "portex"
+        ],
+        "configuration": "./language-configuration.json",
+        "extensions": [
+          ".px"
+        ],
+        "id": "portex"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "portex",
+        "path": "./snippets/portex.json"
+      }
+    ],
+    "configuration": {
+      "title": "Portex",
+      "properties": {
+        "portex.serverPath": {
+          "type": "string",
+          "default": "portex-lsp",
+          "description": "Path to the portex-lsp server binary"
+        }
+      }
+    }
+  },
+  "description": "Portex language support: highlighting, snippets, and LSP autocomplete, hover, diagnostics, and go-to-definition",
+  "displayName": "Portex Language",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "name": "portex-lang",
+  "publisher": "pragyan-basnet",
+  "version": "0.2.0",
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:portex"
+  ],
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

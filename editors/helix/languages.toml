@@ -1,0 +1,10 @@
+# Merge into ~/.config/helix/languages.toml
+[language-server.portex-lsp]
+command = "portex-lsp"
+
+[[language]]
+name = "portex"
+scope = "source.portex"
+file-types = ["px"]
+comment-token = "#"
+language-servers = ["portex-lsp"]

@@ -1,0 +1,6 @@
+// Portex example 1: hello
+print("Hello from Portex!")
+let name = "Pragyan Basnet"
+print("Created by", name)
+let year = 2026
+print("Year:", year)

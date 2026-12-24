@@ -1,0 +1,30 @@
+# Portex classes, imports, try/except, f-strings, comprehensions
+import math
+import random
+
+class Student:
+    def __init__(self, name, grade):
+        self.name = name
+        self.grade = grade
+
+    def greet(self):
+        return f"Hi, I am {self.name} from grade {self.grade}"
+
+pragyan = Student("Pragyan", 8)
+print(pragyan.greet())
+print(pragyan.name, pragyan.grade)
+
+squares = [n * n for n in range(1, 6)]
+print("squares", squares)
+evens = [n for n in range(10) if n % 2 == 0]
+print("evens", evens)
+
+print("sqrt 144 =", math.sqrt(144))
+print("pi =", math.pi)
+print("random choice:", random.choice(["Portex", "Python", "Rust"]))
+
+try:
+    print(10 / 0)
+except:
+    print("Oops, division by zero caught!")
+print("Program continues")

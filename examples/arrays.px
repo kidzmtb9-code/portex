@@ -1,0 +1,19 @@
+// Portex arrays + for loops (Python-like, compiled to native code)
+let skills = ["HTML", "CSS", "JavaScript", "Rust"]
+print("My skills:", skills)
+print("First skill:", skills[0])
+print("Total skills:", len(skills))
+
+push(skills, "Portex")
+skills[0] = "HTML5"
+print("Updated:", skills)
+
+for skill in skills {
+    print("I know", skill)
+}
+
+let total = 0
+for n in range(1, 11) {
+    total = total + n
+}
+print("Sum 1..10 =", total)

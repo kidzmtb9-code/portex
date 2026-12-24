@@ -1,0 +1,38 @@
+# Portex standard library tour
+import math
+import json
+import base64
+import statistics
+import string
+import os
+from math import sqrt, factorial
+from collections import Counter
+import itertools as it
+
+print("sqrt", sqrt(144))
+print("factorial", factorial(5))
+print("gcd", math.gcd(48, 36))
+print("sin", math.sin(math.radians(90)))
+print("e", math.e)
+data = json.loads('{"name": "Portex", "fast": true, "nums": [1, 2, 3]}')
+print("json name", data["name"])
+print("json dumps", json.dumps({"lang": "Portex", "version": 7}))
+print("base64", base64.b64encode("Portex"))
+print("base64 back", base64.b64decode("UG9ydGV4"))
+print("mean", statistics.mean([10, 20, 30]))
+print("median", statistics.median([1, 3, 2]))
+print("counter", Counter(["a", "b", "a"]))
+print("chain", it.chain([1, 2], [3, 4]))
+print("digits", string.digits)
+print("cwd exists", os.path.exists(os.getcwd()))
+print("chr ord", chr(65), ord("A"))
+print("hex bin", hex(255), bin(5))
+print("round", round(3.14159, 2))
+print("any all", any([False, True]), all([True, True]))
+words = ["portex", "is", "fast"]
+print("title", "portex is fast".title())
+print("startswith", "Portex".startswith("Por"))
+nums = [3, 1, 2]
+nums.sort()
+print("sorted in place", nums)
+print("set", set([1, 1, 2, 3, 3]))

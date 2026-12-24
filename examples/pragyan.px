@@ -1,0 +1,23 @@
+# My first Portex program, by Pragyan Basnet
+import math
+from statistics import mean
+
+class Student:
+    def __init__(self, name, grade):
+        self.name = name
+        self.grade = grade
+    def introduce(self):
+        return f"Hi, I am {self.name} from grade {self.grade}"
+
+me = Student("Pragyan Basnet", 8)
+print(me.introduce())
+print("I built Portex: Python-like, but compiled and faster!")
+
+marks = [95, 88, 92, 100, 85]
+print("My marks:", marks)
+print("Average:", mean(marks))
+print("Best:", max(marks))
+print("Square root of 144:", math.sqrt(144))
+
+for n in range(1, 6):
+    print(n, "squared is", n * n)

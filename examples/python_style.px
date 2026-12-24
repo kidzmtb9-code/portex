@@ -1,0 +1,31 @@
+# Portex written exactly like Python
+def greet(name):
+    return "Hello " + name
+
+name = "Pragyan"
+print(greet(name))
+print(name.upper())
+
+skills = ["HTML", "CSS", "Rust"]
+skills.append("Portex")
+for skill in skills:
+    print("I know", skill)
+
+person = {"name": "Pragyan Basnet", "city": "Kathmandu", "grade": 8}
+print(person)
+print(person["name"], "lives in", person["city"])
+person["dream"] = "great developer"
+print(person.keys())
+
+numbers = [5, 2, 9, 1]
+print("sum", sum(numbers), "min", min(numbers), "max", max(numbers))
+
+score = 85
+if score >= 90:
+    print("A grade")
+elif score >= 80:
+    print("B grade")
+else:
+    print("keep practicing")
+
+print(type(skills), type(person), int("42") + 8)
