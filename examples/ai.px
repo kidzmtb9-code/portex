@@ -1,0 +1,35 @@
+# Portex AI: tensors, layers, autograd, tokenizer, transformer training
+import ai
+
+# Tensor operations and matrix multiplication
+a = [[1, 2], [3, 4]]
+b = [[5, 6], [7, 8]]
+print("matmul:", ai.matmul(a, b))
+print("transpose:", ai.transpose(a))
+print("relu:", ai.relu([[-1, 2], [3, -4]]))
+print("softmax:", ai.softmax([[1, 2, 3]]))
+
+# Neural network linear layer: y = xW + b
+print("linear:", ai.linear([[1, 2]], [[0.5, 1], [1.5, 2]], [0.1, 0.2]))
+
+# Attention layer
+q = [[1, 0], [0, 1]]
+print("attention:", ai.attention(q, q, [[10, 20], [30, 40]]))
+
+# Automatic differentiation: f(x) = tanh(x^2 + 3x), returns [f, f']
+print("autograd f(1), f'(1):", ai.autograd(1))
+
+# Tokenizer
+print("words:", ai.tokenize("Portex can learn AI!"))
+print("vocab:", ai.vocab("banana"))
+print("encode:", ai.encode("banana", "banana"))
+print("decode:", ai.decode([1, 0, 2], "banana"))
+
+# Train a transformer language model and generate text (inference)
+text = "pragyan built portex. portex is fast. pragyan loves ai. portex can learn. "
+result = ai.train_transformer(text, 800)
+model = result[0]
+print("model id:", model)
+print("parameters:", result[1])
+print("final loss:", result[2])
+print("generated:", ai.generate(model, "pragyan ", 40, 0.7))

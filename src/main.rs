@@ -9,6 +9,7 @@ use std::env;
 use std::fs;
 use std::process::exit;
 use std::rc::Rc;
+mod ai;
 mod codegen;
 
 // ---------------- Lexer ----------------
@@ -1166,7 +1167,7 @@ fn eval(expr: &Expr, env: &Rc<RefCell<Env>>) -> Result<Value, String> {
                         ("string", "ascii_uppercase") => Some(Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into())),
                         ("string", "digits") => Some(Value::Str("0123456789".into())),
                         ("sys", "platform") => Some(Value::Str(std::env::consts::OS.into())),
-                        ("sys", "version") => Some(Value::Str("Portex 0.7.0".into())),
+                        ("sys", "version") => Some(Value::Str("Portex 0.8.0".into())),
                         ("sys", "argv") => Some(Value::Array(Rc::new(RefCell::new(std::env::args().map(Value::Str).collect())))),
                         ("os", "path") => Some(Value::Module("os.path".into())),
                         ("os", "name") => Some(Value::Str(std::env::consts::OS.into())),
@@ -1778,6 +1779,25 @@ fn now_string() -> String {
     )
 }
 
+fn to_matrix(v: &Value) -> Result<ai::Matrix, String> {
+    match v {
+        Value::Array(rows) => rows.borrow().iter().map(|row| match row {
+            Value::Array(cells) => cells.borrow().iter().map(|c| c.as_num()).collect(),
+            Value::Num(n) => Ok(vec![*n]),
+            other => Err(format!("tensor rows must be lists of numbers, got {}", other.display())),
+        }).collect(),
+        other => Err(format!("expected a tensor (list of lists), got {}", other.display())),
+    }
+}
+fn from_matrix(m: ai::Matrix) -> Value {
+    Value::Array(Rc::new(RefCell::new(m.into_iter().map(|row| {
+        Value::Array(Rc::new(RefCell::new(row.into_iter().map(Value::Num).collect())))
+    }).collect())))
+}
+fn num_list(v: &Value) -> Vec<f64> {
+    match v { Value::Array(items) => items.borrow().iter().filter_map(|i| i.as_num().ok()).collect(), _ => Vec::new() }
+}
+
 fn call_module(module: &str, method: &str, args: Vec<Value>) -> Result<Value, String> {
     match (module, method) {
         ("math", "sqrt") => Ok(Value::Num(args.first().map(|a| a.as_num()).transpose()?.unwrap_or(0.0).sqrt())),
@@ -2112,6 +2132,26 @@ fn call_module(module: &str, method: &str, args: Vec<Value>) -> Result<Value, St
                 .collect();
             Ok(Value::Array(Rc::new(RefCell::new(entries))))
         }
+
+        ("ai", "matmul") => Ok(from_matrix(ai::matmul(&to_matrix(&args[0])?, &to_matrix(&args[1])?)?)),
+        ("ai", "transpose") => Ok(from_matrix(ai::transpose(&to_matrix(&args[0])?))),
+        ("ai", "add") => Ok(from_matrix(ai::add(&to_matrix(&args[0])?, &to_matrix(&args[1])?)?)),
+        ("ai", "scale") => Ok(from_matrix(ai::scale(&to_matrix(&args[0])?, num_arg(&args, 1)))),
+        ("ai", "relu") => Ok(from_matrix(ai::relu(&to_matrix(&args[0])?))),
+        ("ai", "sigmoid") => Ok(from_matrix(ai::sigmoid(&to_matrix(&args[0])?))),
+        ("ai", "tanh") => Ok(from_matrix(ai::tanh_mat(&to_matrix(&args[0])?))),
+        ("ai", "softmax") => Ok(from_matrix(ai::softmax_rows(&to_matrix(&args[0])?))),
+        ("ai", "linear") => Ok(from_matrix(ai::linear(&to_matrix(&args[0])?, &to_matrix(&args[1])?, &num_list(&args[2]))?)),
+        ("ai", "attention") => Ok(from_matrix(ai::attention(&to_matrix(&args[0])?, &to_matrix(&args[1])?, &to_matrix(&args[2])?)?)),
+        ("ai", "mse") => Ok(Value::Num(ai::mse(&to_matrix(&args[0])?, &to_matrix(&args[1])?))),
+        ("ai", "autograd") => { let (f, d) = ai::autograd_demo(num_arg(&args, 0)); Ok(Value::Array(Rc::new(RefCell::new(vec![Value::Num(f), Value::Num(d)])))) }
+        ("ai", "tokenize") => Ok(Value::Array(Rc::new(RefCell::new(ai::word_tokenize(&str_arg(&args, 0)).into_iter().map(Value::Str).collect())))),
+        ("ai", "vocab") => Ok(Value::Array(Rc::new(RefCell::new(ai::char_vocab(&str_arg(&args, 0)).into_iter().map(|c| Value::Str(c.to_string())).collect())))),
+        ("ai", "encode") => { let vocab = ai::char_vocab(&str_arg(&args, 1)); Ok(Value::Array(Rc::new(RefCell::new(ai::encode(&str_arg(&args, 0), &vocab).into_iter().map(Value::Num).collect())))) }
+        ("ai", "decode") => { let vocab = ai::char_vocab(&str_arg(&args, 1)); Ok(Value::Str(ai::decode(&num_list(&args[0]), &vocab))) }
+        ("ai", "train_transformer") => { let (id, params, loss) = ai::train_transformer(&str_arg(&args, 0), num_arg(&args, 1) as usize); Ok(Value::Array(Rc::new(RefCell::new(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)])))) }
+        ("ai", "generate") => Ok(Value::Str(ai::generate(num_arg(&args, 0) as usize, &str_arg(&args, 1), num_arg(&args, 2) as usize, if args.len() > 3 { num_arg(&args, 3) } else { 0.8 })?)),
+        ("ai", "model_info") => { let (params, loss, vocab) = ai::model_info(num_arg(&args, 0) as usize)?; Ok(Value::Array(Rc::new(RefCell::new(vec![Value::Num(params as f64), Value::Num(loss), Value::Num(vocab as f64)])))) }
         _ => Err(format!("module '{module}' has no function '{method}'")),
     }
 }
@@ -2512,7 +2552,7 @@ fn exec(stmt: &Stmt, env: &Rc<RefCell<Env>>) -> Result<Flow, String> {
             }
         }
         Stmt::Import(name, alias) => {
-            const MODULES: &[&str] = &["math", "random", "time", "json", "os", "sys", "string", "datetime", "collections", "itertools", "re", "base64", "csv", "statistics", "requests", "pathlib", "hashlib"];
+            const MODULES: &[&str] = &["math", "random", "time", "json", "os", "sys", "string", "datetime", "collections", "itertools", "re", "base64", "csv", "statistics", "requests", "pathlib", "hashlib", "ai"];
             if !MODULES.contains(&name.as_str()) {
                 return Err(format!("no module named '{name}' (available: {})", MODULES.join(", ")));
             }

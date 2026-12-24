@@ -243,7 +243,7 @@ fn vx_get_attr(t: Value, attr: &str) -> Value {
             ("string", "ascii_uppercase") => Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into()),
             ("string", "digits") => Value::Str("0123456789".into()),
             ("sys", "platform") => Value::Str(std::env::consts::OS.into()),
-            ("sys", "version") => Value::Str("Portex 0.7.0".into()),
+            ("sys", "version") => Value::Str("Portex 0.8.0".into()),
             ("sys", "argv") => Value::Array(std::env::args().map(Value::Str).collect()),
             ("os", "path") => Value::Module("os.path".into()),
             ("os", "name") => Value::Str(std::env::consts::OS.into()),
@@ -260,6 +260,22 @@ fn vx_set_attr(t: Value, attr: &str, v: Value) -> Value {
         }
         other => panic!("cannot set attribute on {}", other.display()),
     }
+}
+fn vx_to_matrix(v: &Value) -> ai::Matrix {
+    match v {
+        Value::Array(rows) => rows.iter().map(|row| match row {
+            Value::Array(cells) => cells.iter().map(|c| c.num()).collect(),
+            Value::Num(n) => vec![*n],
+            other => panic!("tensor rows must be lists of numbers, got {}", other.display()),
+        }).collect(),
+        other => panic!("expected a tensor (list of lists), got {}", other.display()),
+    }
+}
+fn vx_from_matrix(m: ai::Matrix) -> Value {
+    Value::Array(m.into_iter().map(|row| Value::Array(row.into_iter().map(Value::Num).collect())).collect())
+}
+fn vx_num_list(v: &Value) -> Vec<f64> {
+    match v { Value::Array(items) => items.iter().map(|i| i.num()).collect(), _ => Vec::new() }
 }
 fn vx_module(module: &str, method: &str, args: Vec<Value>) -> Value {
     match (module, method) {
@@ -816,6 +832,26 @@ fn vx_module_extra(module: &str, method: &str, args: Vec<Value>) -> Value {
         }
         ("pathlib", "Path") => Value::File(vx_str_arg(&args, 0), "path".into()),
         ("json", "loads") => vx_parse_json(&vx_str_arg(&args, 0)),
+
+        ("ai", "matmul") => vx_from_matrix(ai::matmul(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1])).unwrap()),
+        ("ai", "transpose") => vx_from_matrix(ai::transpose(&vx_to_matrix(&args[0]))),
+        ("ai", "add") => vx_from_matrix(ai::add(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1])).unwrap()),
+        ("ai", "scale") => vx_from_matrix(ai::scale(&vx_to_matrix(&args[0]), vx_num_arg(&args, 1))),
+        ("ai", "relu") => vx_from_matrix(ai::relu(&vx_to_matrix(&args[0]))),
+        ("ai", "sigmoid") => vx_from_matrix(ai::sigmoid(&vx_to_matrix(&args[0]))),
+        ("ai", "tanh") => vx_from_matrix(ai::tanh_mat(&vx_to_matrix(&args[0]))),
+        ("ai", "softmax") => vx_from_matrix(ai::softmax_rows(&vx_to_matrix(&args[0]))),
+        ("ai", "linear") => vx_from_matrix(ai::linear(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1]), &vx_num_list(&args[2])).unwrap()),
+        ("ai", "attention") => vx_from_matrix(ai::attention(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1]), &vx_to_matrix(&args[2])).unwrap()),
+        ("ai", "mse") => Value::Num(ai::mse(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1]))),
+        ("ai", "autograd") => { let (f, d) = ai::autograd_demo(vx_num_arg(&args, 0)); Value::Array(vec![Value::Num(f), Value::Num(d)]) }
+        ("ai", "tokenize") => Value::Array(ai::word_tokenize(&vx_str_arg(&args, 0)).into_iter().map(Value::Str).collect()),
+        ("ai", "vocab") => Value::Array(ai::char_vocab(&vx_str_arg(&args, 0)).into_iter().map(|c| Value::Str(c.to_string())).collect()),
+        ("ai", "encode") => { let vocab = ai::char_vocab(&vx_str_arg(&args, 1)); Value::Array(ai::encode(&vx_str_arg(&args, 0), &vocab).into_iter().map(Value::Num).collect()) }
+        ("ai", "decode") => { let vocab = ai::char_vocab(&vx_str_arg(&args, 1)); Value::Str(ai::decode(&vx_num_list(&args[0]), &vocab)) }
+        ("ai", "train_transformer") => { let (id, params, loss) = ai::train_transformer(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize); Value::Array(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)]) }
+        ("ai", "generate") => Value::Str(ai::generate(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1), vx_num_arg(&args, 2) as usize, if args.len() > 3 { vx_num_arg(&args, 3) } else { 0.8 }).unwrap()),
+        ("ai", "model_info") => { let (params, loss, vocab) = ai::model_info(vx_num_arg(&args, 0) as usize).unwrap(); Value::Array(vec![Value::Num(params as f64), Value::Num(loss), Value::Num(vocab as f64)]) }
         _ => panic!("module '{module}' has no function '{method}'"),
     }
 }
@@ -876,7 +912,7 @@ impl Gen {
             Expr::Method(target, method, args) => {
                 let arg_code: Vec<String> = args.iter().map(|a| self.expr(a)).collect();
                 if let Expr::Var(module) = target.as_ref() {
-                    if ["math", "random", "time", "json", "os", "sys", "string", "datetime", "collections", "itertools", "re", "base64", "csv", "statistics", "requests", "pathlib", "hashlib"].contains(&module.as_str()) {
+                    if ["math", "random", "time", "json", "os", "sys", "string", "datetime", "collections", "itertools", "re", "base64", "csv", "statistics", "requests", "pathlib", "hashlib", "ai"].contains(&module.as_str()) {
                         return format!(
                             "vx_module(\"{module}\", \"{method}\", vec![{}])",
                             arg_code.join(", ")
@@ -1148,7 +1184,9 @@ pub fn compile_to_rust(program: &[Stmt]) -> String {
     }
     let mut out = String::from("#![allow(warnings)]\n// Generated by the Portex compiler (Rust backend). Do not edit.\n");
     out.push_str(RUNTIME);
-    out.push('\n');
+    out.push_str("\nmod ai {\n");
+    out.push_str(include_str!("ai.rs"));
+    out.push_str("\n}\n");
 
     let mut imports: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();

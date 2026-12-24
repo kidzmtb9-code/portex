@@ -284,6 +284,7 @@ const MODULES: &[(&str, &str)] = &[
     ("requests", "Web library: get(url)"),
     ("pathlib", "Path library: Path(file).read_text()"),
     ("hashlib", "Hash library: sha256, md5"),
+    ("ai", "AI library: tensors, matmul, layers, autograd, transformer training and generation"),
 ];
 
 // ---------- document analysis ----------
@@ -556,7 +557,7 @@ fn main() {
                     ),
                     (
                         "serverInfo",
-                        obj(vec![("name", s("portex-lsp")), ("version", s("0.7.0"))]),
+                        obj(vec![("name", s("portex-lsp")), ("version", s("0.8.0"))]),
                     ),
                 ]),
             ),

@@ -117,3 +117,16 @@ go-to-definition, and document symbols. The VS Code extension in
 run `npm install` in the extension folder for vscode-languageclient).
 
 Editor support for all IDEs lives in `editors/` (VS Code, Neovim, Emacs, Sublime Text, Helix, Zed, JetBrains, Kate) — one LSP server, every editor.
+
+## AI library (v0.8.0)
+
+`import ai` gives Portex a built-in AI library, in interpreter and compiled modes:
+
+- Tensors and matrix multiplication: `ai.matmul`, `ai.transpose`, `ai.add`, `ai.scale`
+- Neural network layers: `ai.linear` (dense), `ai.attention` (scaled dot-product), `ai.relu`, `ai.sigmoid`, `ai.tanh`, `ai.softmax`, `ai.mse`
+- Automatic differentiation: scalar autograd engine powering training; `ai.autograd(x)` shows value and derivative
+- Tokenizer: `ai.tokenize` (words), `ai.vocab`, `ai.encode`, `ai.decode` (characters)
+- Transformer architecture: embeddings, causal self-attention, feed-forward MLP, residual connections, Adam optimizer, cross-entropy loss
+- Training and inference: `ai.train_transformer(text, steps)` returns `[model_id, parameters, loss]`; `ai.generate(model_id, prompt, count, temperature)` generates text; `ai.model_info(model_id)` reports parameters, loss, vocabulary size
+
+See `examples/ai.px`. This is a small educational model (thousands of parameters), not a ChatGPT-scale system: big LLMs need billions of parameters, huge datasets, and GPU clusters.
