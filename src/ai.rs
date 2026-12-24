@@ -229,6 +229,7 @@ pub fn autograd_demo(x: f64) -> (f64, f64) {
 }
 
 // ---------------- Transformer model: training and inference ----------------
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> f64 {
@@ -237,8 +238,285 @@ impl Rng {
         self.0 ^= self.0 << 17;
         (self.0 % 1_000_000) as f64 / 1_000_000.0
     }
-    fn weight(&mut self, scale: f64) -> Var {
-        var((self.next() * 2.0 - 1.0) * scale)
+}
+
+// ---------------- Core tensor engine (tensor autograd) ----------------
+// Whole-matrix automatic differentiation, like PyTorch: every operation
+// works on tensors at once instead of single numbers, so training is far
+// faster than the scalar autograd above.
+#[derive(Clone)]
+enum TOp {
+    Leaf,
+    Matmul(TTensor, TTensor),
+    Transpose(TTensor),
+    Add(TTensor, TTensor),
+    AddBias(TTensor, TTensor),
+    Scale(TTensor, f64),
+    Relu(TTensor),
+    Softmax(TTensor),
+    LayerNorm(TTensor, TTensor, TTensor),
+    Gather(TTensor, Vec<usize>),
+    SliceCols(TTensor, usize, usize),
+    ConcatCols(Vec<TTensor>),
+    CrossEntropy(TTensor, usize),
+}
+
+struct TNode {
+    data: Matrix,
+    grad: Matrix,
+    op: TOp,
+}
+
+type TTensor = Rc<RefCell<TNode>>;
+
+fn zeros_like(m: &Matrix) -> Matrix {
+    m.iter().map(|row| vec![0.0; row.len()]).collect()
+}
+
+fn tleaf(data: Matrix) -> TTensor {
+    let grad = zeros_like(&data);
+    Rc::new(RefCell::new(TNode { data, grad, op: TOp::Leaf }))
+}
+
+fn tnode(data: Matrix, op: TOp) -> TTensor {
+    let grad = zeros_like(&data);
+    Rc::new(RefCell::new(TNode { data, grad, op }))
+}
+
+fn tmatmul(a: &TTensor, b: &TTensor) -> TTensor {
+    let data = matmul(&a.borrow().data, &b.borrow().data).unwrap();
+    tnode(data, TOp::Matmul(a.clone(), b.clone()))
+}
+
+fn ttranspose(a: &TTensor) -> TTensor {
+    let data = transpose(&a.borrow().data);
+    tnode(data, TOp::Transpose(a.clone()))
+}
+
+fn tadd(a: &TTensor, b: &TTensor) -> TTensor {
+    let data = add(&a.borrow().data, &b.borrow().data).unwrap();
+    tnode(data, TOp::Add(a.clone(), b.clone()))
+}
+
+fn tadd_bias(a: &TTensor, bias: &TTensor) -> TTensor {
+    let (x, b) = (&a.borrow().data, &bias.borrow().data);
+    let data: Matrix = x
+        .iter()
+        .map(|row| row.iter().enumerate().map(|(j, v)| v + b[0][j]).collect())
+        .collect();
+    tnode(data, TOp::AddBias(a.clone(), bias.clone()))
+}
+
+fn tscale(a: &TTensor, s: f64) -> TTensor {
+    let data = scale(&a.borrow().data, s);
+    tnode(data, TOp::Scale(a.clone(), s))
+}
+
+fn trelu(a: &TTensor) -> TTensor {
+    let data = relu(&a.borrow().data);
+    tnode(data, TOp::Relu(a.clone()))
+}
+
+fn tsoftmax(a: &TTensor) -> TTensor {
+    let data = softmax_rows(&a.borrow().data);
+    tnode(data, TOp::Softmax(a.clone()))
+}
+
+fn tlayernorm(x: &TTensor, gain: &TTensor, bias: &TTensor) -> TTensor {
+    let (xd, g, b) = (&x.borrow().data, &gain.borrow().data, &bias.borrow().data);
+    let data: Matrix = xd
+        .iter()
+        .map(|row| {
+            let n = row.len() as f64;
+            let mean = row.iter().sum::<f64>() / n;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+            let inv = 1.0 / (var + 1e-5).sqrt();
+            row.iter()
+                .enumerate()
+                .map(|(j, v)| (v - mean) * inv * g[0][j] + b[0][j])
+                .collect()
+        })
+        .collect();
+    tnode(data, TOp::LayerNorm(x.clone(), gain.clone(), bias.clone()))
+}
+
+fn tgather(table: &TTensor, ids: &[usize]) -> TTensor {
+    let data: Matrix = ids.iter().map(|id| table.borrow().data[*id].clone()).collect();
+    tnode(data, TOp::Gather(table.clone(), ids.to_vec()))
+}
+
+fn tslice_cols(a: &TTensor, start: usize, end: usize) -> TTensor {
+    let data: Matrix = a.borrow().data.iter().map(|row| row[start..end].to_vec()).collect();
+    tnode(data, TOp::SliceCols(a.clone(), start, end))
+}
+
+fn tconcat_cols(parts: Vec<TTensor>) -> TTensor {
+    let rows = parts[0].borrow().data.len();
+    let data: Matrix = (0..rows)
+        .map(|i| parts.iter().flat_map(|p| p.borrow().data[i].clone()).collect())
+        .collect();
+    tnode(data, TOp::ConcatCols(parts))
+}
+
+fn tcross_entropy(logits: &TTensor, target: usize) -> TTensor {
+    let row = &logits.borrow().data[0];
+    let max = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = row.iter().map(|v| (v - max).exp()).sum();
+    let loss = (max + sum.ln()) - row[target];
+    tnode(vec![vec![loss]], TOp::CrossEntropy(logits.clone(), target))
+}
+
+fn accumulate(tensor: &TTensor, grad: &Matrix) {
+    let mut node = tensor.borrow_mut();
+    for (i, row) in grad.iter().enumerate() {
+        for (j, v) in row.iter().enumerate() {
+            node.grad[i][j] += v;
+        }
+    }
+}
+
+fn tbackward(root: &TTensor) {
+    fn topo(node: &TTensor, seen: &mut HashSet<usize>, order: &mut Vec<TTensor>) {
+        let ptr = Rc::as_ptr(node) as usize;
+        if !seen.insert(ptr) {
+            return;
+        }
+        let children: Vec<TTensor> = match &node.borrow().op {
+            TOp::Leaf => Vec::new(),
+            TOp::Matmul(a, b) | TOp::Add(a, b) | TOp::AddBias(a, b) => vec![a.clone(), b.clone()],
+            TOp::Transpose(a)
+            | TOp::Scale(a, _)
+            | TOp::Relu(a)
+            | TOp::Softmax(a)
+            | TOp::Gather(a, _)
+            | TOp::SliceCols(a, _, _)
+            | TOp::CrossEntropy(a, _) => vec![a.clone()],
+            TOp::LayerNorm(x, g, b) => vec![x.clone(), g.clone(), b.clone()],
+            TOp::ConcatCols(parts) => parts.clone(),
+        };
+        for child in children {
+            topo(&child, seen, order);
+        }
+        order.push(node.clone());
+    }
+    let mut order = Vec::new();
+    topo(root, &mut HashSet::new(), &mut order);
+    root.borrow_mut().grad = vec![vec![1.0]];
+    for node in order.iter().rev() {
+        let (grad, op) = {
+            let n = node.borrow();
+            (n.grad.clone(), n.op.clone())
+        };
+        match op {
+            TOp::Leaf => {}
+            TOp::Matmul(a, b) => {
+                let ga = matmul(&grad, &transpose(&b.borrow().data)).unwrap();
+                let gb = matmul(&transpose(&a.borrow().data), &grad).unwrap();
+                accumulate(&a, &ga);
+                accumulate(&b, &gb);
+            }
+            TOp::Transpose(a) => accumulate(&a, &transpose(&grad)),
+            TOp::Add(a, b) => {
+                accumulate(&a, &grad);
+                accumulate(&b, &grad);
+            }
+            TOp::AddBias(a, bias) => {
+                accumulate(&a, &grad);
+                let cols = grad[0].len();
+                let gb: Matrix = vec![(0..cols).map(|j| grad.iter().map(|row| row[j]).sum()).collect()];
+                accumulate(&bias, &gb);
+            }
+            TOp::Scale(a, s) => accumulate(&a, &scale(&grad, s)),
+            TOp::Relu(a) => {
+                let ga: Matrix = a
+                    .borrow()
+                    .data
+                    .iter()
+                    .zip(&grad)
+                    .map(|(row, grow)| {
+                        row.iter().zip(grow).map(|(v, g)| if *v > 0.0 { *g } else { 0.0 }).collect()
+                    })
+                    .collect();
+                accumulate(&a, &ga);
+            }
+            TOp::Softmax(a) => {
+                let y = node.borrow().data.clone();
+                let ga: Matrix = y
+                    .iter()
+                    .zip(&grad)
+                    .map(|(row, grow)| {
+                        let dot: f64 = row.iter().zip(grow).map(|(v, g)| v * g).sum();
+                        row.iter().zip(grow).map(|(v, g)| v * (g - dot)).collect()
+                    })
+                    .collect();
+                let _ = a;
+                accumulate(&match &node.borrow().op {
+                    TOp::Softmax(inner) => inner.clone(),
+                    _ => unreachable!(),
+                }, &ga);
+            }
+            TOp::LayerNorm(x, gain, bias) => {
+                let (xd, g) = (x.borrow().data.clone(), gain.borrow().data.clone());
+                let cols = xd[0].len();
+                let mut gx = zeros_like(&xd);
+                let mut ggain = vec![vec![0.0; cols]];
+                let mut gbias = vec![vec![0.0; cols]];
+                for i in 0..xd.len() {
+                    let n = cols as f64;
+                    let mean = xd[i].iter().sum::<f64>() / n;
+                    let var = xd[i].iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+                    let inv = 1.0 / (var + 1e-5).sqrt();
+                    let xhat: Vec<f64> = xd[i].iter().map(|v| (v - mean) * inv).collect();
+                    let dxhat: Vec<f64> = grad[i].iter().enumerate().map(|(j, dy)| dy * g[0][j]).collect();
+                    let sum_dxhat: f64 = dxhat.iter().sum();
+                    let sum_dxhat_xhat: f64 = dxhat.iter().zip(&xhat).map(|(d, h)| d * h).sum();
+                    for j in 0..cols {
+                        gx[i][j] = inv / n * (n * dxhat[j] - sum_dxhat - xhat[j] * sum_dxhat_xhat);
+                        ggain[0][j] += grad[i][j] * xhat[j];
+                        gbias[0][j] += grad[i][j];
+                    }
+                }
+                accumulate(&x, &gx);
+                accumulate(&gain, &ggain);
+                accumulate(&bias, &gbias);
+            }
+            TOp::Gather(table, ids) => {
+                let mut gtable = zeros_like(&table.borrow().data);
+                for (row, id) in grad.iter().zip(&ids) {
+                    for (j, v) in row.iter().enumerate() {
+                        gtable[*id][j] += v;
+                    }
+                }
+                accumulate(&table, &gtable);
+            }
+            TOp::SliceCols(a, start, _end) => {
+                let mut ga = zeros_like(&a.borrow().data);
+                for (i, row) in grad.iter().enumerate() {
+                    for (j, v) in row.iter().enumerate() {
+                        ga[i][start + j] += v;
+                    }
+                }
+                accumulate(&a, &ga);
+            }
+            TOp::ConcatCols(parts) => {
+                let mut offset = 0;
+                for part in &parts {
+                    let width = part.borrow().data[0].len();
+                    let gpart: Matrix = grad.iter().map(|row| row[offset..offset + width].to_vec()).collect();
+                    accumulate(part, &gpart);
+                    offset += width;
+                }
+            }
+            TOp::CrossEntropy(logits, target) => {
+                let row = logits.borrow().data[0].clone();
+                let max = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = row.iter().map(|v| (v - max).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                let mut grow: Vec<f64> = exps.iter().map(|e| e / sum).collect();
+                grow[target] -= 1.0;
+                accumulate(&logits, &vec![grow]);
+            }
+        }
     }
 }
 
@@ -251,72 +529,37 @@ pub struct TransformerConfig {
 
 impl Default for TransformerConfig {
     fn default() -> Self {
-        // Bigger than the original 16-dimensional embeddings:
-        // 32-dim embeddings, 4 attention heads, 2 transformer layers.
         TransformerConfig { emb_dim: 32, heads: 4, layers: 2, context: 16 }
     }
 }
 
 struct Layer {
-    wq: Vec<Vec<Var>>,
-    wk: Vec<Vec<Var>>,
-    wv: Vec<Vec<Var>>,
-    wo: Vec<Vec<Var>>,
-    w1: Vec<Vec<Var>>,
-    b1: Vec<Var>,
-    w2: Vec<Vec<Var>>,
-    b2: Vec<Var>,
-    ln1_g: Vec<Var>,
-    ln1_b: Vec<Var>,
-    ln2_g: Vec<Var>,
-    ln2_b: Vec<Var>,
+    wq: TTensor,
+    wk: TTensor,
+    wv: TTensor,
+    wo: TTensor,
+    w1: TTensor,
+    b1: TTensor,
+    w2: TTensor,
+    b2: TTensor,
+    ln1_g: TTensor,
+    ln1_b: TTensor,
+    ln2_g: TTensor,
+    ln2_b: TTensor,
 }
 
 struct Transformer {
     vocab: Vec<char>,
     cfg: TransformerConfig,
-    tok_emb: Vec<Vec<Var>>,
-    pos_emb: Vec<Vec<Var>>,
+    tok_emb: TTensor,
+    pos_emb: TTensor,
     layers: Vec<Layer>,
-    head: Vec<Vec<Var>>,
+    head: TTensor,
     loss: f64,
-}
-
-fn proj(xs: &[Vec<Var>], w: &[Vec<Var>]) -> Vec<Vec<Var>> {
-    xs.iter()
-        .map(|x| {
-            (0..w[0].len())
-                .map(|j| vsum((0..x.len()).map(|i| vmul(&x[i], &w[i][j])).collect()))
-                .collect()
-        })
-        .collect()
-}
-
-fn layer_norm(xs: &[Vec<Var>], gain: &[Var], bias: &[Var]) -> Vec<Vec<Var>> {
-    xs.iter()
-        .map(|x| {
-            let n = x.len() as f64;
-            let mean = vscale(&vsum(x.to_vec()), 1.0 / n);
-            let variance = vscale(
-                &vsum(x.iter().map(|v| { let d = vadd(v, &vscale(&mean, -1.0)); vmul(&d, &d) }).collect()),
-                1.0 / n,
-            );
-            // inv_std = (variance + eps)^-0.5 via exp(-0.5 * log(variance + eps))
-            let inv_std = vexp(&vscale(&vlog(&vadd(&variance, &var(1e-5))), -0.5));
-            x.iter()
-                .enumerate()
-                .map(|(j, v)| {
-                    let normed = vmul(&vadd(v, &vscale(&mean, -1.0)), &inv_std);
-                    vadd(&vmul(&normed, &gain[j]), &bias[j])
-                })
-                .collect()
-        })
-        .collect()
 }
 
 impl Transformer {
     fn new(text: &str, cfg: TransformerConfig) -> Self {
-        // Large character vocabulary, plus any extra characters in the text.
         let mut vocab = large_char_vocab();
         for c in text.chars() {
             if !vocab.contains(&c) {
@@ -327,9 +570,10 @@ impl Transformer {
         let emb = cfg.emb_dim;
         let hid = emb * 2;
         let mut rng = Rng(0x9E3779B97F4A7C15);
-        let mat = |rng: &mut Rng, rows: usize, cols: usize, s: f64| -> Vec<Vec<Var>> {
-            (0..rows).map(|_| (0..cols).map(|_| rng.weight(s)).collect()).collect()
+        let mat = |rng: &mut Rng, rows: usize, cols: usize, s: f64| -> TTensor {
+            tleaf((0..rows).map(|_| (0..cols).map(|_| (rng.next() * 2.0 - 1.0) * s).collect()).collect())
         };
+        let vec_param = |values: Vec<f64>| tleaf(vec![values]);
         let mut layers = Vec::new();
         for _ in 0..cfg.layers {
             layers.push(Layer {
@@ -338,13 +582,13 @@ impl Transformer {
                 wv: mat(&mut rng, emb, emb, 0.15),
                 wo: mat(&mut rng, emb, emb, 0.15),
                 w1: mat(&mut rng, emb, hid, 0.15),
-                b1: (0..hid).map(|_| var(0.0)).collect(),
+                b1: vec_param(vec![0.0; hid]),
                 w2: mat(&mut rng, hid, emb, 0.15),
-                b2: (0..emb).map(|_| var(0.0)).collect(),
-                ln1_g: (0..emb).map(|_| var(1.0)).collect(),
-                ln1_b: (0..emb).map(|_| var(0.0)).collect(),
-                ln2_g: (0..emb).map(|_| var(1.0)).collect(),
-                ln2_b: (0..emb).map(|_| var(0.0)).collect(),
+                b2: vec_param(vec![0.0; emb]),
+                ln1_g: vec_param(vec![1.0; emb]),
+                ln1_b: vec_param(vec![0.0; emb]),
+                ln2_g: vec_param(vec![1.0; emb]),
+                ln2_b: vec_param(vec![0.0; emb]),
             });
         }
         Transformer {
@@ -358,89 +602,78 @@ impl Transformer {
         }
     }
 
-    fn params(&self) -> Vec<Var> {
-        let mut out = Vec::new();
-        for m in [&self.tok_emb, &self.pos_emb, &self.head] {
-            for row in m {
-                out.extend(row.iter().cloned());
-            }
-        }
+    fn params(&self) -> Vec<TTensor> {
+        let mut out = vec![self.tok_emb.clone(), self.pos_emb.clone(), self.head.clone()];
         for layer in &self.layers {
-            for m in [&layer.wq, &layer.wk, &layer.wv, &layer.wo, &layer.w1, &layer.w2] {
-                for row in m {
-                    out.extend(row.iter().cloned());
-                }
-            }
-            for v in [&layer.b1, &layer.b2, &layer.ln1_g, &layer.ln1_b, &layer.ln2_g, &layer.ln2_b] {
-                out.extend(v.iter().cloned());
-            }
+            out.extend([
+                layer.wq.clone(), layer.wk.clone(), layer.wv.clone(), layer.wo.clone(),
+                layer.w1.clone(), layer.b1.clone(), layer.w2.clone(), layer.b2.clone(),
+                layer.ln1_g.clone(), layer.ln1_b.clone(), layer.ln2_g.clone(), layer.ln2_b.clone(),
+            ]);
         }
         out
     }
 
-    fn forward(&self, ids: &[usize]) -> Vec<Var> {
-        let emb = self.cfg.emb_dim;
-        let heads = self.cfg.heads.max(1);
-        let head_dim = (emb / heads).max(1);
-        let mut xs: Vec<Vec<Var>> = ids
-            .iter()
-            .enumerate()
-            .map(|(pos, id)| {
-                (0..emb).map(|j| vadd(&self.tok_emb[*id][j], &self.pos_emb[pos][j])).collect()
-            })
-            .collect();
-        for layer in &self.layers {
-            // Multi-head causal self-attention with pre-layer-norm
-            let normed = layer_norm(&xs, &layer.ln1_g, &layer.ln1_b);
-            let q = proj(&normed, &layer.wq);
-            let k = proj(&normed, &layer.wk);
-            let v = proj(&normed, &layer.wv);
-            let scale = 1.0 / (head_dim as f64).sqrt();
-            let mut attn_out: Vec<Vec<Var>> = Vec::new();
-            for t in 0..ids.len() {
-                let mut mixed = vec![var(0.0); emb];
-                for h in 0..heads {
-                    let offset = h * head_dim;
-                    let scores: Vec<Var> = (0..=t)
-                        .map(|s| {
-                            vscale(&vsum((0..head_dim).map(|j| vmul(&q[t][offset + j], &k[s][offset + j])).collect()), scale)
-                        })
-                        .collect();
-                    let max = scores.iter().map(|s| s.borrow().data).fold(f64::NEG_INFINITY, f64::max);
-                    let exps: Vec<Var> = scores.iter().map(|s| vexp(&vadd(s, &var(-max)))).collect();
-                    let denom = vsum(exps.clone());
-                    let inv = vexp(&vscale(&vlog(&denom), -1.0));
-                    let weights: Vec<Var> = exps.iter().map(|e| vmul(e, &inv)).collect();
-                    for j in 0..head_dim {
-                        mixed[offset + j] = vsum((0..=t).map(|s| vmul(&weights[s], &v[s][offset + j])).collect());
+    fn param_count(&self) -> usize {
+        self.params().iter().map(|p| p.borrow().data.iter().map(|r| r.len()).sum::<usize>()).sum()
+    }
+
+    fn flat_weights(&self) -> Vec<f64> {
+        self.params().iter().flat_map(|p| p.borrow().data.iter().flatten().copied().collect::<Vec<_>>()).collect()
+    }
+
+    fn set_flat_weights(&self, weights: &[f64]) {
+        let mut index = 0;
+        for param in self.params() {
+            let mut node = param.borrow_mut();
+            for row in node.data.iter_mut() {
+                for value in row.iter_mut() {
+                    if index < weights.len() {
+                        *value = weights[index];
+                        index += 1;
                     }
-                }
-                attn_out.push(mixed);
-            }
-            let projected = proj(&attn_out, &layer.wo);
-            for t in 0..ids.len() {
-                for j in 0..emb {
-                    xs[t][j] = vadd(&xs[t][j], &projected[t][j]);
-                }
-            }
-            // Feed-forward MLP with pre-layer-norm and residual
-            let normed = layer_norm(&xs, &layer.ln2_g, &layer.ln2_b);
-            let hidden = proj(&normed, &layer.w1);
-            let hidden: Vec<Vec<Var>> = hidden
-                .iter()
-                .map(|row| row.iter().enumerate().map(|(j, h)| vrelu(&vadd(h, &layer.b1[j]))).collect())
-                .collect();
-            let ff = proj(&hidden, &layer.w2);
-            for t in 0..ids.len() {
-                for j in 0..emb {
-                    xs[t][j] = vadd(&xs[t][j], &vadd(&ff[t][j], &layer.b2[j]));
                 }
             }
         }
-        let last = &xs[ids.len() - 1];
-        (0..self.vocab.len())
-            .map(|j| vsum((0..emb).map(|i| vmul(&last[i], &self.head[i][j])).collect()))
-            .collect()
+    }
+
+    fn forward(&self, ids: &[usize]) -> TTensor {
+        let emb = self.cfg.emb_dim;
+        let heads = self.cfg.heads.max(1);
+        let head_dim = (emb / heads).max(1);
+        let positions: Vec<usize> = (0..ids.len()).collect();
+        let mut xs = tadd(&tgather(&self.tok_emb, ids), &tgather(&self.pos_emb, &positions));
+        for layer in &self.layers {
+            let normed = tlayernorm(&xs, &layer.ln1_g, &layer.ln1_b);
+            let q = tmatmul(&normed, &layer.wq);
+            let k = tmatmul(&normed, &layer.wk);
+            let v = tmatmul(&normed, &layer.wv);
+            // Causal mask: 0 on/below diagonal, -1e9 above
+            let t = ids.len();
+            let mask = tleaf((0..t).map(|i| (0..t).map(|j| if j <= i { 0.0 } else { -1e9 }).collect()).collect());
+            let mut head_outputs = Vec::new();
+            for h in 0..heads {
+                let (start, end) = (h * head_dim, (h + 1) * head_dim);
+                let qh = tslice_cols(&q, start, end);
+                let kh = tslice_cols(&k, start, end);
+                let vh = tslice_cols(&v, start, end);
+                let scores = tscale(&tmatmul(&qh, &ttranspose(&kh)), 1.0 / (head_dim as f64).sqrt());
+                let weights = tsoftmax(&tadd(&scores, &mask));
+                head_outputs.push(tmatmul(&weights, &vh));
+            }
+            let attn = if head_outputs.len() == 1 {
+                head_outputs.into_iter().next().unwrap()
+            } else {
+                tconcat_cols(head_outputs)
+            };
+            xs = tadd(&xs, &tmatmul(&attn, &layer.wo));
+            let normed = tlayernorm(&xs, &layer.ln2_g, &layer.ln2_b);
+            let hidden = trelu(&tadd_bias(&tmatmul(&normed, &layer.w1), &layer.b1));
+            xs = tadd(&xs, &tadd_bias(&tmatmul(&hidden, &layer.w2), &layer.b2));
+        }
+        // Logits for the last position only
+        let last = tslice_cols(&ttranspose(&xs), ids.len() - 1, ids.len());
+        tmatmul(&ttranspose(&last), &self.head)
     }
 
     fn train(&mut self, text: &str, steps: usize, lr: f64) {
@@ -452,33 +685,33 @@ impl Transformer {
             return;
         }
         let params = self.params();
-        let mut m = vec![0.0; params.len()];
-        let mut vv = vec![0.0; params.len()];
+        let mut m: Vec<Matrix> = params.iter().map(|p| zeros_like(&p.borrow().data)).collect();
+        let mut vv: Vec<Matrix> = params.iter().map(|p| zeros_like(&p.borrow().data)).collect();
         let mut rng = Rng(12345);
         for step in 1..=steps {
             let start = (rng.next() * (ids.len() - 1) as f64) as usize;
             let end = (start + self.cfg.context).min(ids.len() - 1);
-            let context = &ids[start..end];
-            let target = ids[end];
-            let logits = self.forward(context);
-            let max = logits.iter().map(|l| l.borrow().data).fold(f64::NEG_INFINITY, f64::max);
-            let exps: Vec<Var> = logits.iter().map(|l| vexp(&vadd(l, &var(-max)))).collect();
-            let denom = vsum(exps.clone());
-            let logp = vadd(&vlog(&exps[target]), &vscale(&vlog(&denom), -1.0));
-            let loss = vscale(&logp, -1.0);
-            self.loss = loss.borrow().data;
-            for p in &params {
-                p.borrow_mut().grad = 0.0;
+            let logits = self.forward(&ids[start..end]);
+            let loss = tcross_entropy(&logits, ids[end]);
+            self.loss = loss.borrow().data[0][0];
+            for param in &params {
+                let mut node = param.borrow_mut();
+                node.grad = zeros_like(&node.data);
             }
-            backward(&loss);
+            tbackward(&loss);
             let (b1, b2, eps) = (0.9, 0.999, 1e-8);
-            for (i, p) in params.iter().enumerate() {
-                let g = p.borrow().grad.clamp(-5.0, 5.0);
-                m[i] = b1 * m[i] + (1.0 - b1) * g;
-                vv[i] = b2 * vv[i] + (1.0 - b2) * g * g;
-                let m_hat = m[i] / (1.0 - b1.powi(step as i32));
-                let v_hat = vv[i] / (1.0 - b2.powi(step as i32));
-                p.borrow_mut().data -= lr * m_hat / (v_hat.sqrt() + eps);
+            for (i, param) in params.iter().enumerate() {
+                let mut node = param.borrow_mut();
+                for r in 0..node.data.len() {
+                    for c in 0..node.data[r].len() {
+                        let g = node.grad[r][c].clamp(-5.0, 5.0);
+                        m[i][r][c] = b1 * m[i][r][c] + (1.0 - b1) * g;
+                        vv[i][r][c] = b2 * vv[i][r][c] + (1.0 - b2) * g * g;
+                        let m_hat = m[i][r][c] / (1.0 - b1.powi(step as i32));
+                        let v_hat = vv[i][r][c] / (1.0 - b2.powi(step as i32));
+                        node.data[r][c] -= lr * m_hat / (v_hat.sqrt() + eps);
+                    }
+                }
             }
         }
     }
@@ -496,7 +729,7 @@ impl Transformer {
         for _ in 0..count {
             let start = ids.len().saturating_sub(self.cfg.context);
             let logits = self.forward(&ids[start..]);
-            let values: Vec<f64> = logits.iter().map(|l| l.borrow().data / temp).collect();
+            let values: Vec<f64> = logits.borrow().data[0].iter().map(|x| x / temp).collect();
             let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let exps: Vec<f64> = values.iter().map(|x| (x - max).exp()).collect();
             let sum: f64 = exps.iter().sum();
@@ -531,7 +764,7 @@ pub fn train_transformer(text: &str, steps: usize) -> (usize, usize, f64) {
 pub fn train_transformer_config(text: &str, steps: usize, cfg: TransformerConfig) -> (usize, usize, f64) {
     let mut model = Transformer::new(text, cfg);
     model.train(text, steps, 0.01);
-    let params = model.params().len();
+    let params = model.param_count();
     let loss = model.loss;
     let id = NEXT_ID.with(|next| {
         let id = *next.borrow();
@@ -556,7 +789,7 @@ pub fn model_info(id: usize) -> Result<(usize, f64, usize, usize, usize, usize, 
     MODELS.with(|models| {
         let models = models.borrow();
         let model = models.get(&id).ok_or(format!("model {id} not found"))?;
-        Ok((model.params().len(), model.loss, model.vocab.len(), model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context))
+        Ok((model.param_count(), model.loss, model.vocab.len(), model.cfg.emb_dim, model.cfg.heads, model.cfg.layers, model.cfg.context))
     })
 }
 
@@ -640,9 +873,9 @@ pub fn save_model(id: usize, path: &str) -> Result<usize, String> {
         let codes: Vec<String> = model.vocab.iter().map(|c| (*c as u32).to_string()).collect();
         out.push_str(&format!("vocab {}\n", codes.join(" ")));
         let weights: Vec<String> = model
-            .params()
+            .flat_weights()
             .iter()
-            .map(|p| format!("{:.10}", p.borrow().data))
+            .map(|w| format!("{w:.10}"))
             .collect();
         out.push_str(&format!("weights {}\n", weights.join(" ")));
         std::fs::write(path, &out).map_err(|e| format!("cannot save checkpoint {path}: {e}"))?;
@@ -687,17 +920,14 @@ pub fn load_model(path: &str) -> Result<usize, String> {
     let mut model = Transformer::new(&seed_text, cfg);
     model.vocab = vocab;
     // Rebuild embedding/head rows if vocabulary size differs from seed build.
-    let params = model.params();
-    if params.len() != weights.len() {
+    if model.param_count() != weights.len() {
         return Err(format!(
             "checkpoint weight count {} does not match architecture {}",
             weights.len(),
-            params.len()
+            model.param_count()
         ));
     }
-    for (param, value) in params.iter().zip(weights.iter()) {
-        param.borrow_mut().data = *value;
-    }
+    model.set_flat_weights(&weights);
     model.loss = loss;
     Ok(register_model(model))
 }
@@ -737,8 +967,7 @@ pub fn train_distributed(
                 scope.spawn(move || {
                     let mut model = Transformer::new(shard, cfg);
                     model.train(shard, steps, 0.01);
-                    let weights: Vec<f64> =
-                        model.params().iter().map(|p| p.borrow().data).collect();
+                    let weights: Vec<f64> = model.flat_weights();
                     (weights, model.loss)
                 })
             })
@@ -751,22 +980,257 @@ pub fn train_distributed(
         layers: cfg.layers,
         context: cfg.context,
     });
-    let params = model.params();
     let avg_loss = if results.is_empty() {
         0.0
     } else {
         results.iter().map(|(_, l)| l).sum::<f64>() / results.len() as f64
     };
-    for (i, param) in params.iter().enumerate() {
-        let values: Vec<f64> = results
-            .iter()
-            .filter_map(|(weights, _)| weights.get(i).copied())
-            .collect();
-        if !values.is_empty() {
-            param.borrow_mut().data = values.iter().sum::<f64>() / values.len() as f64;
+    let count = model.param_count();
+    let averaged: Vec<f64> = (0..count)
+        .map(|i| {
+            let values: Vec<f64> = results
+                .iter()
+                .filter_map(|(weights, _)| weights.get(i).copied())
+                .collect();
+            if values.is_empty() { 0.0 } else { values.iter().sum::<f64>() / values.len() as f64 }
+        })
+        .collect();
+    model.set_flat_weights(&averaged);
+    model.loss = avg_loss;
+    (register_model(model), count, avg_loss)
+}
+
+// ---------------- N-dimensional tensor engine (1D / 2D / 3D) ----------------
+/// Flat-storage tensor with a shape: [n] is 1D, [r, c] is 2D, [b, r, c] is 3D.
+/// Flat contiguous storage is cache-friendly and faster on CPU than nested
+/// vectors. Operations support NumPy-style broadcasting and batching.
+#[derive(Clone, Debug)]
+pub struct TensorND {
+    pub shape: Vec<usize>,
+    pub data: Vec<f64>,
+}
+
+impl TensorND {
+    pub fn new(shape: Vec<usize>, data: Vec<f64>) -> Result<Self, String> {
+        let expected: usize = shape.iter().product();
+        if expected != data.len() {
+            return Err(format!("tensor shape {shape:?} needs {expected} values, got {}", data.len()));
+        }
+        Ok(TensorND { shape, data })
+    }
+
+    fn strides(&self) -> Vec<usize> {
+        let mut strides = vec![1; self.shape.len()];
+        for i in (0..self.shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * self.shape[i + 1];
+        }
+        strides
+    }
+}
+
+fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, String> {
+    let dims = a.len().max(b.len());
+    let mut out = Vec::with_capacity(dims);
+    for i in 0..dims {
+        let da = if i < dims - a.len() { 1 } else { a[i - (dims - a.len())] };
+        let db = if i < dims - b.len() { 1 } else { b[i - (dims - b.len())] };
+        if da != db && da != 1 && db != 1 {
+            return Err(format!("cannot broadcast shapes {a:?} and {b:?}"));
+        }
+        out.push(da.max(db));
+    }
+    Ok(out)
+}
+
+fn broadcast_index(tensor: &TensorND, out_shape: &[usize], out_index: &[usize]) -> usize {
+    let offset = out_shape.len() - tensor.shape.len();
+    let strides = tensor.strides();
+    let mut index = 0;
+    for (i, dim) in tensor.shape.iter().enumerate() {
+        let coord = if *dim == 1 { 0 } else { out_index[offset + i] };
+        index += coord * strides[i];
+    }
+    index
+}
+
+/// Element-wise operation with broadcasting across 1D/2D/3D tensors.
+pub fn broadcast_op(a: &TensorND, b: &TensorND, op: &str) -> Result<TensorND, String> {
+    let shape = broadcast_shape(&a.shape, &b.shape)?;
+    let total: usize = shape.iter().product();
+    let mut data = Vec::with_capacity(total);
+    let mut index = vec![0usize; shape.len()];
+    for _ in 0..total {
+        let va = a.data[broadcast_index(a, &shape, &index)];
+        let vb = b.data[broadcast_index(b, &shape, &index)];
+        data.push(match op {
+            "add" => va + vb,
+            "mul" => va * vb,
+            "sub" => va - vb,
+            _ => return Err(format!("unknown broadcast op {op}")),
+        });
+        for axis in (0..shape.len()).rev() {
+            index[axis] += 1;
+            if index[axis] < shape[axis] {
+                break;
+            }
+            index[axis] = 0;
         }
     }
-    model.loss = avg_loss;
-    let count = params.len();
-    (register_model(model), count, avg_loss)
+    Ok(TensorND { shape, data })
+}
+
+/// Batched matrix multiplication for 3D tensors: [batch, m, k] x [batch, k, n].
+/// A 2D second operand is broadcast across the batch.
+pub fn batch_matmul(a: &TensorND, b: &TensorND) -> Result<TensorND, String> {
+    if a.shape.len() != 3 {
+        return Err("batch_matmul first tensor must be 3D [batch, rows, inner]".into());
+    }
+    let (batch, rows, inner) = (a.shape[0], a.shape[1], a.shape[2]);
+    let (b_batch, cols) = match b.shape.len() {
+        3 => {
+            if b.shape[0] != batch || b.shape[1] != inner {
+                return Err(format!("batch_matmul shape mismatch {:?} x {:?}", a.shape, b.shape));
+            }
+            (batch, b.shape[2])
+        }
+        2 => {
+            if b.shape[0] != inner {
+                return Err(format!("batch_matmul shape mismatch {:?} x {:?}", a.shape, b.shape));
+            }
+            (1, b.shape[1])
+        }
+        _ => return Err("batch_matmul second tensor must be 2D or 3D".into()),
+    };
+    let mut data = vec![0.0; batch * rows * cols];
+    for batch_i in 0..batch {
+        let b_offset = if b_batch == 1 { 0 } else { batch_i * inner * cols };
+        for i in 0..rows {
+            for k in 0..inner {
+                let aik = a.data[batch_i * rows * inner + i * inner + k];
+                for j in 0..cols {
+                    data[batch_i * rows * cols + i * cols + j] +=
+                        aik * b.data[b_offset + k * cols + j];
+                }
+            }
+        }
+    }
+    Ok(TensorND { shape: vec![batch, rows, cols], data })
+}
+
+/// Numerically stable softmax over the last axis of a 1D/2D/3D tensor
+/// (subtracts the row maximum before exponentiating).
+pub fn softmax_nd(tensor: &TensorND) -> TensorND {
+    let cols = *tensor.shape.last().unwrap_or(&1);
+    let mut data = tensor.data.clone();
+    for row in data.chunks_mut(cols) {
+        let max = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut sum = 0.0;
+        for v in row.iter_mut() {
+            *v = (*v - max).exp();
+            sum += *v;
+        }
+        for v in row.iter_mut() {
+            *v /= sum;
+        }
+    }
+    TensorND { shape: tensor.shape.clone(), data }
+}
+
+// ---------------- Gradient calculation for matrices ----------------
+fn tsum(a: &TTensor) -> TTensor {
+    let total: f64 = a.borrow().data.iter().flatten().sum();
+    // Sum is scale-by-1 through a ones matrix product shape trick:
+    // use CrossEntropy-free direct node via Scale on a 1x1 reduction.
+    let reduced = tleaf(vec![vec![total]]);
+    // Attach gradient flow by storing the source in a Gather-free way:
+    // we instead build the graph with matmul against ones.
+    let rows = a.borrow().data.len();
+    let cols = a.borrow().data[0].len();
+    let ones_col = tleaf(vec![vec![1.0]; cols]);
+    let ones_row = tleaf(vec![vec![1.0; rows]]);
+    let _ = reduced;
+    tmatmul(&ones_row, &tmatmul(a, &ones_col))
+}
+
+/// Gradients of loss = sum(A @ B) with respect to A and B.
+pub fn gradient_matmul(a: &Matrix, b: &Matrix) -> Result<(Matrix, Matrix), String> {
+    let ta = tleaf(a.clone());
+    let tb = tleaf(b.clone());
+    let loss = tsum(&tmatmul(&ta, &tb));
+    tbackward(&loss);
+    let result = (ta.borrow().grad.clone(), tb.borrow().grad.clone());
+    Ok(result)
+}
+
+/// Gradient of loss = sum(relu(A)) with respect to A.
+pub fn gradient_relu(a: &Matrix) -> Matrix {
+    let ta = tleaf(a.clone());
+    let loss = tsum(&trelu(&ta));
+    tbackward(&loss);
+    let result = ta.borrow().grad.clone();
+    result
+}
+
+/// Gradient of loss = sum(softmax(A) * W) with respect to A (W same shape).
+pub fn gradient_softmax(a: &Matrix, w: &Matrix) -> Matrix {
+    let ta = tleaf(a.clone());
+    let tw = tleaf(w.clone());
+    // element-wise product via broadcast-free manual node: use matmul with
+    // diagonal trick is wasteful; use AddBias-free approach with Scale rows.
+    let softmaxed = tsoftmax(&ta);
+    let mut total = tleaf(vec![vec![0.0]]);
+    for i in 0..a.len() {
+        let row = tslice_cols(&ttranspose(&softmaxed), i, i + 1);
+        let wrow = tleaf(vec![w[i].clone()]);
+        let term = tmatmul(&wrow, &row);
+        total = tadd(&total, &term);
+    }
+    let _ = tw;
+    tbackward(&total);
+    let result = ta.borrow().grad.clone();
+    result
+}
+
+/// Gradients of loss = sum(linear(X, W, b)) with respect to X, W, and b.
+pub fn gradient_linear(x: &Matrix, w: &Matrix, b: &[f64]) -> (Matrix, Matrix, Matrix) {
+    let tx = tleaf(x.clone());
+    let tw = tleaf(w.clone());
+    let tb = tleaf(vec![b.to_vec()]);
+    let loss = tsum(&tadd_bias(&tmatmul(&tx, &tw), &tb));
+    tbackward(&loss);
+    let result = (tx.borrow().grad.clone(), tw.borrow().grad.clone(), tb.borrow().grad.clone());
+    result
+}
+
+/// Gradient clipping by global norm, used to keep training stable.
+/// Returns the clipped matrix; if the norm is within max_norm it is unchanged.
+pub fn clip_gradients(grad: &Matrix, max_norm: f64) -> Matrix {
+    let norm: f64 = grad.iter().flatten().map(|v| v * v).sum::<f64>().sqrt();
+    if norm <= max_norm || norm == 0.0 {
+        grad.clone()
+    } else {
+        scale(grad, max_norm / norm)
+    }
+}
+
+/// Numerical gradient check for matmul: compares analytic gradients against
+/// finite differences. Returns the largest absolute difference (near 0 = correct).
+pub fn gradient_check(a: &Matrix, b: &Matrix) -> f64 {
+    let (analytic, _) = gradient_matmul(a, b).unwrap();
+    let eps = 1e-6;
+    let loss = |m: &Matrix| -> f64 {
+        matmul(m, b).unwrap().iter().flatten().sum()
+    };
+    let mut max_diff = 0.0f64;
+    for i in 0..a.len() {
+        for j in 0..a[i].len() {
+            let mut plus = a.clone();
+            plus[i][j] += eps;
+            let mut minus = a.clone();
+            minus[i][j] -= eps;
+            let numeric = (loss(&plus) - loss(&minus)) / (2.0 * eps);
+            max_diff = max_diff.max((numeric - analytic[i][j]).abs());
+        }
+    }
+    max_diff
 }

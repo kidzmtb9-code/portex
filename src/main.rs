@@ -1167,7 +1167,7 @@ fn eval(expr: &Expr, env: &Rc<RefCell<Env>>) -> Result<Value, String> {
                         ("string", "ascii_uppercase") => Some(Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into())),
                         ("string", "digits") => Some(Value::Str("0123456789".into())),
                         ("sys", "platform") => Some(Value::Str(std::env::consts::OS.into())),
-                        ("sys", "version") => Some(Value::Str("Portex 0.10.0".into())),
+                        ("sys", "version") => Some(Value::Str("Portex 0.11.0".into())),
                         ("sys", "argv") => Some(Value::Array(Rc::new(RefCell::new(std::env::args().map(Value::Str).collect())))),
                         ("os", "path") => Some(Value::Module("os.path".into())),
                         ("os", "name") => Some(Value::Str(std::env::consts::OS.into())),
@@ -1798,6 +1798,46 @@ fn num_list(v: &Value) -> Vec<f64> {
     match v { Value::Array(items) => items.borrow().iter().filter_map(|i| i.as_num().ok()).collect(), _ => Vec::new() }
 }
 
+fn to_nd(v: &Value) -> Result<ai::TensorND, String> {
+    fn shape_of(v: &Value) -> Vec<usize> {
+        match v {
+            Value::Array(items) => {
+                let items = items.borrow();
+                let mut shape = vec![items.len()];
+                if let Some(first) = items.first() {
+                    shape.extend(shape_of(first));
+                }
+                shape
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn flatten(v: &Value, out: &mut Vec<f64>) -> Result<(), String> {
+        match v {
+            Value::Array(items) => {
+                for item in items.borrow().iter() { flatten(item, out)?; }
+                Ok(())
+            }
+            other => { out.push(other.as_num()?); Ok(()) }
+        }
+    }
+    let mut data = Vec::new();
+    flatten(v, &mut data)?;
+    ai::TensorND::new(shape_of(v), data)
+}
+fn from_nd(t: &ai::TensorND) -> Value {
+    fn build(shape: &[usize], data: &[f64]) -> Value {
+        if shape.len() <= 1 {
+            return Value::Array(Rc::new(RefCell::new(data.iter().map(|v| Value::Num(*v)).collect())));
+        }
+        let chunk: usize = shape[1..].iter().product();
+        Value::Array(Rc::new(RefCell::new(
+            (0..shape[0]).map(|i| build(&shape[1..], &data[i * chunk..(i + 1) * chunk])).collect(),
+        )))
+    }
+    build(&t.shape, &t.data)
+}
+
 fn call_module(module: &str, method: &str, args: Vec<Value>) -> Result<Value, String> {
     match (module, method) {
         ("math", "sqrt") => Ok(Value::Num(args.first().map(|a| a.as_num()).transpose()?.unwrap_or(0.0).sqrt())),
@@ -2162,6 +2202,20 @@ fn call_module(module: &str, method: &str, args: Vec<Value>) -> Result<Value, St
         ("ai", "save_model") => Ok(Value::Num(ai::save_model(num_arg(&args, 0) as usize, &str_arg(&args, 1))? as f64)),
         ("ai", "load_model") => Ok(Value::Num(ai::load_model(&str_arg(&args, 0))? as f64)),
         ("ai", "train_distributed") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 3 { num_arg(&args, 3) as usize } else { 32 }, heads: if args.len() > 4 { num_arg(&args, 4) as usize } else { 4 }, layers: if args.len() > 5 { num_arg(&args, 5) as usize } else { 2 }, context: if args.len() > 6 { num_arg(&args, 6) as usize } else { 16 } }; let (id, params, loss) = ai::train_distributed(&str_arg(&args, 0), num_arg(&args, 1) as usize, num_arg(&args, 2) as usize, cfg); Ok(Value::Array(Rc::new(RefCell::new(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)])))) }
+
+        ("ai", "broadcast_add") => Ok(from_nd(&ai::broadcast_op(&to_nd(&args[0])?, &to_nd(&args[1])?, "add")?)),
+        ("ai", "broadcast_mul") => Ok(from_nd(&ai::broadcast_op(&to_nd(&args[0])?, &to_nd(&args[1])?, "mul")?)),
+        ("ai", "batch_matmul") => Ok(from_nd(&ai::batch_matmul(&to_nd(&args[0])?, &to_nd(&args[1])?)?)),
+        ("ai", "shape") => Ok(Value::Array(Rc::new(RefCell::new(to_nd(&args[0])?.shape.into_iter().map(|n| Value::Num(n as f64)).collect())))),
+        ("ai", "softmax_nd") => Ok(from_nd(&ai::softmax_nd(&to_nd(&args[0])?))),
+
+        ("ai", "gradient_matmul") => { let (ga, gb) = ai::gradient_matmul(&to_matrix(&args[0])?, &to_matrix(&args[1])?)?; Ok(Value::Array(Rc::new(RefCell::new(vec![from_matrix(ga), from_matrix(gb)])))) }
+        ("ai", "gradient_relu") => Ok(from_matrix(ai::gradient_relu(&to_matrix(&args[0])?))),
+        ("ai", "gradient_softmax") => Ok(from_matrix(ai::gradient_softmax(&to_matrix(&args[0])?, &to_matrix(&args[1])?))),
+        ("ai", "gradient_linear") => { let (gx, gw, gb) = ai::gradient_linear(&to_matrix(&args[0])?, &to_matrix(&args[1])?, &num_list(&args[2])); Ok(Value::Array(Rc::new(RefCell::new(vec![from_matrix(gx), from_matrix(gw), from_matrix(gb)])))) }
+
+        ("ai", "clip_gradients") => Ok(from_matrix(ai::clip_gradients(&to_matrix(&args[0])?, num_arg(&args, 1)))),
+        ("ai", "gradient_check") => Ok(Value::Num(ai::gradient_check(&to_matrix(&args[0])?, &to_matrix(&args[1])?))),
         _ => Err(format!("module '{module}' has no function '{method}'")),
     }
 }

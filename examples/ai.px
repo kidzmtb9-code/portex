@@ -9,6 +9,13 @@ print("transpose:", ai.transpose(a))
 print("relu:", ai.relu([[-1, 2], [3, -4]]))
 print("softmax:", ai.softmax([[1, 2, 3]]))
 
+# N-dimensional tensor engine: 1D, 2D, 3D, broadcasting, batch operations
+print("shape 3d:", ai.shape([[[1, 2], [3, 4]], [[5, 6], [7, 8]]]))
+print("broadcast 2d+1d:", ai.broadcast_add([[1, 2], [3, 4]], [10, 20]))
+print("broadcast 3d+2d:", ai.broadcast_mul([[[1, 2]], [[3, 4]]], [[10, 100]]))
+print("batch matmul:", ai.batch_matmul([[[1, 2], [3, 4]], [[5, 6], [7, 8]]], [[1, 0], [0, 1]]))
+print("stable softmax big numbers:", ai.softmax_nd([[1000, 1001, 1002]]))
+
 # Neural network linear layer: y = xW + b
 print("linear:", ai.linear([[1, 2]], [[0.5, 1], [1.5, 2]], [0.1, 0.2]))
 
@@ -19,6 +26,16 @@ print("attention:", ai.attention(q, q, [[10, 20], [30, 40]]))
 # Automatic differentiation: f(x) = tanh(x^2 + 3x), returns [f, f']
 print("autograd f(1), f'(1):", ai.autograd(1))
 
+# Gradient calculation for matrices
+grads = ai.gradient_matmul(a, b)
+print("grad A:", grads[0])
+print("grad B:", grads[1])
+print("grad relu:", ai.gradient_relu([[-1, 2], [3, -4]]))
+print("grad linear:", ai.gradient_linear([[1, 2]], [[0.5, 1], [1.5, 2]], [0.1, 0.2]))
+
+print("gradient check max diff:", ai.gradient_check(a, b))
+print("clipped gradients:", ai.clip_gradients([[3, 4]], 2.5))
+
 # Tokenizer
 print("words:", ai.tokenize("Portex can learn AI!"))
 print("vocab:", ai.vocab("banana"))
@@ -28,7 +45,7 @@ print("decode:", ai.decode([1, 0, 2], "banana"))
 
 # Train a transformer language model and generate text (inference)
 text = "pragyan built portex. portex is fast. pragyan loves ai. portex can learn. "
-result = ai.train_transformer(text, 250, 32, 4, 2, 16)
+result = ai.train_transformer(text, 800, 32, 4, 2, 16)
 model = result[0]
 print("model id:", model)
 print("parameters:", result[1])

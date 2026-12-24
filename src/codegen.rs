@@ -243,7 +243,7 @@ fn vx_get_attr(t: Value, attr: &str) -> Value {
             ("string", "ascii_uppercase") => Value::Str("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into()),
             ("string", "digits") => Value::Str("0123456789".into()),
             ("sys", "platform") => Value::Str(std::env::consts::OS.into()),
-            ("sys", "version") => Value::Str("Portex 0.10.0".into()),
+            ("sys", "version") => Value::Str("Portex 0.11.0".into()),
             ("sys", "argv") => Value::Array(std::env::args().map(Value::Str).collect()),
             ("os", "path") => Value::Module("os.path".into()),
             ("os", "name") => Value::Str(std::env::consts::OS.into()),
@@ -276,6 +276,37 @@ fn vx_from_matrix(m: ai::Matrix) -> Value {
 }
 fn vx_num_list(v: &Value) -> Vec<f64> {
     match v { Value::Array(items) => items.iter().map(|i| i.num()).collect(), _ => Vec::new() }
+}
+fn vx_to_nd(v: &Value) -> ai::TensorND {
+    fn shape_of(v: &Value) -> Vec<usize> {
+        match v {
+            Value::Array(items) => {
+                let mut shape = vec![items.len()];
+                if let Some(first) = items.first() { shape.extend(shape_of(first)); }
+                shape
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn flatten(v: &Value, out: &mut Vec<f64>) {
+        match v {
+            Value::Array(items) => { for item in items { flatten(item, out); } }
+            other => out.push(other.num()),
+        }
+    }
+    let mut data = Vec::new();
+    flatten(v, &mut data);
+    ai::TensorND::new(shape_of(v), data).unwrap()
+}
+fn vx_from_nd(t: &ai::TensorND) -> Value {
+    fn build(shape: &[usize], data: &[f64]) -> Value {
+        if shape.len() <= 1 {
+            return Value::Array(data.iter().map(|v| Value::Num(*v)).collect());
+        }
+        let chunk: usize = shape[1..].iter().product();
+        Value::Array((0..shape[0]).map(|i| build(&shape[1..], &data[i * chunk..(i + 1) * chunk])).collect())
+    }
+    build(&t.shape, &t.data)
 }
 fn vx_module(module: &str, method: &str, args: Vec<Value>) -> Value {
     match (module, method) {
@@ -862,6 +893,20 @@ fn vx_module_extra(module: &str, method: &str, args: Vec<Value>) -> Value {
         ("ai", "save_model") => Value::Num(ai::save_model(vx_num_arg(&args, 0) as usize, &vx_str_arg(&args, 1)).unwrap() as f64),
         ("ai", "load_model") => Value::Num(ai::load_model(&vx_str_arg(&args, 0)).unwrap() as f64),
         ("ai", "train_distributed") => { let cfg = ai::TransformerConfig { emb_dim: if args.len() > 3 { vx_num_arg(&args, 3) as usize } else { 32 }, heads: if args.len() > 4 { vx_num_arg(&args, 4) as usize } else { 4 }, layers: if args.len() > 5 { vx_num_arg(&args, 5) as usize } else { 2 }, context: if args.len() > 6 { vx_num_arg(&args, 6) as usize } else { 16 } }; let (id, params, loss) = ai::train_distributed(&vx_str_arg(&args, 0), vx_num_arg(&args, 1) as usize, vx_num_arg(&args, 2) as usize, cfg); Value::Array(vec![Value::Num(id as f64), Value::Num(params as f64), Value::Num(loss)]) }
+
+        ("ai", "broadcast_add") => vx_from_nd(&ai::broadcast_op(&vx_to_nd(&args[0]), &vx_to_nd(&args[1]), "add").unwrap()),
+        ("ai", "broadcast_mul") => vx_from_nd(&ai::broadcast_op(&vx_to_nd(&args[0]), &vx_to_nd(&args[1]), "mul").unwrap()),
+        ("ai", "batch_matmul") => vx_from_nd(&ai::batch_matmul(&vx_to_nd(&args[0]), &vx_to_nd(&args[1])).unwrap()),
+        ("ai", "shape") => Value::Array(vx_to_nd(&args[0]).shape.into_iter().map(|n| Value::Num(n as f64)).collect()),
+        ("ai", "softmax_nd") => vx_from_nd(&ai::softmax_nd(&vx_to_nd(&args[0]))),
+
+        ("ai", "gradient_matmul") => { let (ga, gb) = ai::gradient_matmul(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1])).unwrap(); Value::Array(vec![vx_from_matrix(ga), vx_from_matrix(gb)]) }
+        ("ai", "gradient_relu") => vx_from_matrix(ai::gradient_relu(&vx_to_matrix(&args[0]))),
+        ("ai", "gradient_softmax") => vx_from_matrix(ai::gradient_softmax(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1]))),
+        ("ai", "gradient_linear") => { let (gx, gw, gb) = ai::gradient_linear(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1]), &vx_num_list(&args[2])); Value::Array(vec![vx_from_matrix(gx), vx_from_matrix(gw), vx_from_matrix(gb)]) }
+
+        ("ai", "clip_gradients") => vx_from_matrix(ai::clip_gradients(&vx_to_matrix(&args[0]), vx_num_arg(&args, 1))),
+        ("ai", "gradient_check") => Value::Num(ai::gradient_check(&vx_to_matrix(&args[0]), &vx_to_matrix(&args[1]))),
         _ => panic!("module '{module}' has no function '{method}'"),
     }
 }

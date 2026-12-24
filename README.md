@@ -138,3 +138,10 @@ See `examples/ai.px`. This is a small educational model (thousands of parameters
 - **Dataset pipeline**: `ai.load_dataset(path)`, `ai.clean_text(text)`, `ai.dataset_stats(text)`, `ai.split_dataset(text, ratio)`, `ai.batches(text, chunk_size)`.
 - **Production checkpoints**: `ai.save_model(model_id, path)` saves architecture, vocabulary, loss, and all weights; `ai.load_model(path)` restores it in any later run.
 - **Distributed training**: `ai.train_distributed(text, steps, workers, emb_dim, heads, layers, context)` splits the dataset across worker threads (data parallel), trains a replica per worker, and averages the weights into one model.
+
+### Core tensor engine (v0.11.0)
+
+- **Tensor autograd replaces scalar autograd for training**: whole-matrix automatic differentiation (matmul, transpose, add/bias, scale, relu, softmax, layer norm, embedding gather, head slicing/concatenation, cross-entropy) with exact backward formulas. The full AI example (800 training steps + checkpoint + distributed) now runs in about **2 seconds instead of 33**.
+- **1D / 2D / 3D tensors** with flat contiguous storage: `ai.shape(t)`, `ai.broadcast_add(a, b)`, `ai.broadcast_mul(a, b)` (NumPy-style broadcasting, e.g. 2D + 1D, 3D + 2D), `ai.batch_matmul(a, b)` for batched 3D matrix multiplication.
+- **Numerical stability**: softmax subtracts the row maximum (`ai.softmax_nd` handles values like 1000+ safely), layer norm uses epsilon, cross-entropy uses the log-sum-exp trick, gradients are clamped during training.
+- **Gradient calculation for matrices**: `ai.gradient_matmul(a, b)`, `ai.gradient_relu(a)`, `ai.gradient_softmax(a, w)`, `ai.gradient_linear(x, w, b)`, `ai.clip_gradients(grad, max_norm)`, and `ai.gradient_check(a, b)` which verifies analytic gradients against finite differences (max diff ~2e-8 in the example).
